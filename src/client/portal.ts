@@ -15,6 +15,22 @@ import { checkPortalResponse } from "./apple-session.js";
 const PORTAL_BASE = "https://developer.apple.com/services-account/QH65B2";
 
 /**
+ * Base URL of the portal's newer JSON:API endpoints. Same session cookies and
+ * CSRF tokens as PORTAL_BASE, but no `QH65B2` path segment.
+ */
+const PORTAL_V1_BASE = "https://developer.apple.com/services-account/v1";
+
+/**
+ * Pull Apple's own message out of a JSON:API error body:
+ * `{ "errors": [{ "status", "code", "title", "detail" }] }`.
+ */
+function jsonApiErrorText(body: any): string | undefined {
+  if (!Array.isArray(body?.errors)) return undefined;
+  const messages = body.errors.map((e: any) => e?.detail || e?.title || e?.code).filter(Boolean);
+  return messages.length > 0 ? messages.join("; ") : undefined;
+}
+
+/**
  * Pick a key name that doesn't collide with any existing key in the
  * team. Apple rejects duplicate names with "Another key with same name
  * exists" (resultCode 35). On collision we append " - 1", " - 2", …
@@ -89,6 +105,50 @@ export class PortalClient {
     // checkPortalResponse throws on those.
     checkPortalResponse(data, this.session);
     return { status: res.status, body: data, rawText: text };
+  }
+
+  /**
+   * POST to the portal's JSON:API endpoints (`services-account/v1/…`), which
+   * the developer portal's own pages use for newer features. Fetches the CSRF
+   * tokens first if no earlier call has.
+   *
+   * Unlike the `.action` endpoints, these report failures through the HTTP
+   * status and an `errors` array, so `checkPortalResponse` alone would miss
+   * them.
+   */
+  private async postV1(path: string, body: unknown): Promise<any> {
+    if (!this.csrf) await this.init();
+
+    const headers: Record<string, string> = {
+      Cookie: this.cookieStr,
+      Accept: "application/vnd.api+json, application/json",
+      "Content-Type": "application/vnd.api+json",
+      "X-Requested-With": "XMLHttpRequest",
+    };
+    if (this.csrf) { headers["csrf"] = this.csrf; headers["csrf_ts"] = this.csrfTs; }
+
+    if (process.env.FASTNODE_DEBUG) console.log(`[portal] POST(v1) ${path}`);
+    const res = await fetch(`${PORTAL_V1_BASE}/${path}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+
+    if (res.headers.get("csrf")) { this.csrf = res.headers.get("csrf")!; this.csrfTs = res.headers.get("csrf_ts") ?? ""; }
+    for (const raw of res.headers.getSetCookie?.() ?? []) {
+      const m = raw.match(/^([^=]+)=([^;]*)/);
+      if (m && !this.cookieStr.includes(m[1] + "=")) this.cookieStr += "; " + m[1] + "=" + m[2];
+    }
+
+    const text = await res.text();
+    let data: any = null;
+    try { data = text ? JSON.parse(text) : null; } catch {}
+
+    const errorText = jsonApiErrorText(data);
+    if (errorText) throw new Error(errorText);
+    checkPortalResponse(data, this.session);
+    if (!res.ok) throw new Error(`Portal request failed (${res.status}): ${text.slice(0, 200)}`);
+    return data;
   }
 
   /**
@@ -730,13 +790,46 @@ export class PortalClient {
     return data.certRequests ?? [];
   }
 
+  /**
+   * Create a certificate from a CSR. Returns a record with at least
+   * `certificateId`, plus `certificateContent` (base64 DER) when Apple's
+   * reply includes it.
+   */
   async createCertificate(params: { type: string; csrContent: string; appIdId?: string }): Promise<any> {
+    // Apple's certificate page makes this type through a newer endpoint.
+    if (params.type === PortalClient.CERT_TYPES.DEVELOPER_ID_APPLICATION) {
+      return this.createDeveloperIdApplicationCertificate(params.csrContent);
+    }
     const reqParams: Record<string, string> = {
       teamId: this.teamId, type: params.type, csrContent: params.csrContent,
     };
     if (params.appIdId) reqParams.appIdId = params.appIdId;
     const data = await this.post("account/ios/certificate/submitCertificateRequest.action", reqParams);
     return data.certRequest;
+  }
+
+  /**
+   * Create a "Developer ID Application" certificate through the JSON:API
+   * endpoint that Apple's own certificate page uses. The reply is a JSON:API
+   * resource, not a `certRequest`, so it is flattened to the field names that
+   * callers of `createCertificate` already read.
+   */
+  private async createDeveloperIdApplicationCertificate(csrContent: string): Promise<any> {
+    const reply = await this.postV1("certificates", {
+      data: {
+        type: "certificates",
+        attributes: {
+          certificateType: PortalClient.CERT_TYPES.DEVELOPER_ID_APPLICATION,
+          teamId: this.teamId,
+          csrContent,
+        },
+      },
+    });
+    const id = reply?.data?.id;
+    if (!id) {
+      throw new Error("createCertificate: Apple accepted the request but returned no certificate id.");
+    }
+    return { ...reply.data.attributes, certificateId: id };
   }
 
   async downloadCertificate(certId: string, type: string): Promise<Buffer> {
@@ -815,11 +908,17 @@ export class PortalClient {
     return Buffer.from(await res.arrayBuffer());
   }
 
-  // ── Certificate Type Constants (matching Fastlane) ─────────────────────
+  // ── Certificate Type Constants ─────────────────────────────────────────
 
   /**
-   * Apple certificate type codes — copied 1:1 from Fastlane's
-   * spaceship/portal/certificate.rb IOS_CERTIFICATE_TYPE_IDS / MAC_CERTIFICATE_TYPE_IDS
+   * Apple certificate type codes. Most come from Fastlane's
+   * spaceship/portal/certificate.rb IOS_CERTIFICATE_TYPE_IDS / MAC_CERTIFICATE_TYPE_IDS.
+   *
+   * The Developer ID Application entry deliberately differs. Fastlane maps
+   * `DIVN2GW3XT` to DeveloperIdApplication, but Apple's certificate page uses
+   * that code for the kernel extension certificate, so here it is
+   * DEVELOPER_ID_KEXT. DEVELOPER_ID_APPLICATION is the type name that the
+   * JSON:API endpoint takes; see `createCertificate`.
    */
   static CERT_TYPES = {
     // iOS
@@ -844,7 +943,8 @@ export class PortalClient {
     MAC_INSTALLER_DISTRIBUTION: "2PQI8IDXNH",
     MAC_PRODUCTION_PUSH: "CDZ7EMXIZ1",
     MAC_DEVELOPMENT_PUSH: "HQ4KP3I34R",
-    DEVELOPER_ID_APPLICATION: "DIVN2GW3XT",
+    DEVELOPER_ID_APPLICATION: "DEVELOPER_ID_APPLICATION_G2",
+    DEVELOPER_ID_KEXT: "DIVN2GW3XT",
     DEVELOPER_ID_INSTALLER: "OYVN2GW35E",
   } as const;
 
