@@ -18,7 +18,8 @@
  *   ]
  *
  * As in Fastlane, the upload REPLACES everything: existing usages are deleted
- * first, then the new ones are created, then the answers are published.
+ * first, then the new ones are created, then the answers are published. The one
+ * exception is ADVERTISING_DATA, kept when both sides have it (see below).
  */
 
 import type { AppleSession } from "../client/apple-session.js";
@@ -83,6 +84,13 @@ export interface UploadAppPrivacyResult {
   deleted: number;
   created: number;
   published: boolean;
+  /**
+   * Set when the existing ADVERTISING_DATA answers were kept rather than
+   * replaced: App Store Connect refuses to delete them while the binary tracks
+   * users. `true` alone means they matched; "differs" means the local ones were
+   * not applied and need changing by hand in App Store Connect.
+   */
+  keptAdvertisingData?: true | "differs";
 }
 
 interface IrisResponse { status: number; body: any; text: string }
@@ -132,17 +140,65 @@ export async function selectProviderForApp(session: AppleSession, appId: string,
   throw new Error(`None of this Apple ID's ${providers.length} teams can see app ${appId}.`);
 }
 
+/** One existing answer: the ids of its category, purpose and data protection (null when absent). */
+export interface RemoteAppDataUsage {
+  id: string;
+  category: string | null;
+  purpose: string | null;
+  dataProtection: string | null;
+}
+
 /** Existing privacy answers for an app. */
-export async function listAppDataUsages(session: AppleSession, appId: string): Promise<Array<{ id: string }>> {
-  const all: Array<{ id: string }> = [];
+export async function listAppDataUsages(session: AppleSession, appId: string): Promise<RemoteAppDataUsage[]> {
+  const all: RemoteAppDataUsage[] = [];
   let next: string | null = `/apps/${appId}/dataUsages?include=category,grouping,purpose,dataProtection&limit=500`;
   while (next) {
     const r = await iris(session, "GET", next);
     if (r.status !== 200) fail("List app data usages", r);
-    all.push(...(r.body?.data ?? []).map((d: any) => ({ id: d.id })));
+    all.push(...(r.body?.data ?? []).map((d: any) => ({
+      id: d.id,
+      category: d.relationships?.category?.data?.id ?? null,
+      purpose: d.relationships?.purpose?.data?.id ?? null,
+      dataProtection: d.relationships?.dataProtection?.data?.id ?? null,
+    })));
     next = r.body?.links?.next ?? null;
   }
   return all;
+}
+
+/**
+ * Fastlane's AppPrivacyDetailsHelper.usages_config_from_raw_usages: existing
+ * answers in app_privacy_details.json form, one entry per category with its
+ * purposes and protections sorted and de-duplicated.
+ */
+export function usagesConfigFromRemote(remote: RemoteAppDataUsage[]): AppPrivacyUsage[] {
+  if (remote.length === 1 && remote[0].dataProtection === "DATA_NOT_COLLECTED") {
+    return [{ data_protections: ["DATA_NOT_COLLECTED"] }];
+  }
+  const groups = new Map<string, RemoteAppDataUsage[]>();
+  for (const u of remote) {
+    const key = u.category ?? "";
+    groups.set(key, [...(groups.get(key) ?? []), u]);
+  }
+  return [...groups.keys()].sort().map((category) => {
+    const group = groups.get(category)!;
+    return {
+      category: category as DataUsageCategory,
+      purposes: sortedUnique(group.map((u) => u.purpose)) as DataUsagePurpose[],
+      data_protections: sortedUnique(group.map((u) => u.dataProtection)) as DataProtection[],
+    };
+  });
+}
+
+function sortedUnique(values: Array<string | null | undefined>): string[] {
+  return [...new Set(values.filter((v): v is string => !!v))].sort();
+}
+
+function sameUsage(a: AppPrivacyUsage | undefined, b: AppPrivacyUsage | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.category === b.category
+    && sortedUnique(a.purposes ?? []).join() === sortedUnique(b.purposes ?? []).join()
+    && sortedUnique(a.data_protections).join() === sortedUnique(b.data_protections).join();
 }
 
 /** Spaceship AppDataUsage.create — relationships are sent only when given. */
@@ -184,11 +240,39 @@ export async function uploadAppPrivacyDetails(opts: UploadAppPrivacyOptions): Pr
   await selectProviderForApp(session, appId, onLog);
 
   const existing = await listAppDataUsages(session, appId);
-  onLog(`Deleting ${existing.length} existing answer${existing.length === 1 ? "" : "s"}`);
-  for (const u of existing) await deleteAppDataUsage(session, u.id);
+
+  // fastlane bd548d378: App Store Connect will not delete ADVERTISING_DATA while
+  // the binary tracks users ("Your binary indicates that your app tracks users"),
+  // so when the local answers also have it, keep the remote ones and do not
+  // create them again (that would fail as a duplicate).
+  const AD = "ADVERTISING_DATA";
+  const localAd = usages.find((u) => u.category === AD);
+  const remoteAd = usagesConfigFromRemote(existing).find((u) => u.category === AD);
+  let keptAdvertisingData: UploadAppPrivacyResult["keptAdvertisingData"];
+  const toDelete = existing.filter((u) => {
+    if (u.category !== AD) return true;
+    if (localAd) return false;
+    return true;
+  });
+  if (remoteAd && localAd) {
+    keptAdvertisingData = sameUsage(localAd, remoteAd) ? true : "differs";
+    if (keptAdvertisingData === "differs") {
+      onLog("Warning: the ADVERTISING_DATA answers differ from those in App Store Connect, which cannot be changed here while the app tracks users. "
+        + "Change them by hand in App Store Connect, then download the privacy details again to update the local file.");
+    } else {
+      onLog("Keeping the ADVERTISING_DATA answers already in App Store Connect");
+    }
+  } else if (remoteAd && !localAd) {
+    onLog("Warning: App Store Connect says this app tracks advertising data and the local answers say it does not. "
+      + "Deleting those answers fails if the latest binary's Info.plist still has NSUserTrackingUsageDescription.");
+  }
+
+  onLog(`Deleting ${toDelete.length} existing answer${toDelete.length === 1 ? "" : "s"}`);
+  for (const u of toDelete) await deleteAppDataUsage(session, u.id);
 
   let created = 0;
   for (const usage of usages) {
+    if (keptAdvertisingData && usage.category === AD) continue;
     // "Not collected" has no purposes but still needs one AppDataUsage, so
     // iterate over [null] — the same trick Fastlane uses.
     const purposes: Array<string | null> = usage.purposes?.length ? usage.purposes : [null];
@@ -205,12 +289,12 @@ export async function uploadAppPrivacyDetails(opts: UploadAppPrivacyOptions): Pr
 
   if (skipPublish) {
     onLog("Skipping publish");
-    return { deleted: existing.length, created, published: false };
+    return { deleted: toDelete.length, created, published: false, ...(keptAdvertisingData ? { keptAdvertisingData } : {}) };
   }
   const state = await getAppDataUsagesPublishState(session, appId);
   await publishAppDataUsages(session, state.id);
   onLog("Published");
-  return { deleted: existing.length, created, published: true };
+  return { deleted: toDelete.length, created, published: true, ...(keptAdvertisingData ? { keptAdvertisingData } : {}) };
 }
 
 /** Catch the answers App Store Connect would refuse, before deleting what is there. */

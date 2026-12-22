@@ -6,7 +6,7 @@ import type { ExportMethod } from "../types/index.js";
 // ── Types ──────────────────────────────────────────────────────────────────
 
 export interface ExportOptionsPlistConfig {
-  /** The export method: app-store, ad-hoc, development, enterprise, etc. */
+  /** The export method: app-store-connect, release-testing, debugging, enterprise, etc. (old names still accepted) */
   exportMethod: ExportMethod;
   /** Apple Developer team ID */
   teamId?: string;
@@ -31,6 +31,42 @@ export interface ExportOptionsPlistConfig {
   catalystPlatform?: string;
   /** Additional arbitrary keys to merge into the plist */
   additionalOptions?: Record<string, unknown>;
+}
+
+// ── Export method names (Xcode 16) ────────────────────────────────────────
+
+/** Xcode 16 renamed three export methods and still accepts their old names. */
+export const XCODE_16_EXPORT_METHODS: Readonly<Record<string, ExportMethod>> = Object.freeze({
+  "app-store": "app-store-connect",
+  "ad-hoc": "release-testing",
+  development: "debugging",
+});
+
+/** The default export method, as in fastlane gym since Xcode 16. */
+export const DEFAULT_EXPORT_METHOD: ExportMethod = "app-store-connect";
+
+/** The export method under its pre-Xcode 16 name, which comparisons use. */
+export function legacyExportMethod(method: string): string {
+  for (const [oldName, newName] of Object.entries(XCODE_16_EXPORT_METHODS)) {
+    if (newName === method) return oldName;
+  }
+  return method;
+}
+
+/** The export method for a provisioning profile type (profile types keep the old names). */
+export function exportMethodForProfileType(profileType: string): string {
+  return XCODE_16_EXPORT_METHODS[profileType] ?? profileType;
+}
+
+/**
+ * The deprecation notice for an export method Xcode 16 renamed, or null.
+ * The method itself is still passed to Xcode unchanged.
+ */
+export function deprecatedExportMethodWarning(method: string | undefined): string | null {
+  if (!method) return null;
+  const newName = XCODE_16_EXPORT_METHODS[method];
+  if (!newName) return null;
+  return `The export method '${method}' is deprecated since Xcode 16, use '${newName}' instead`;
 }
 
 // ── Signing Style Inference ────────────────────────────────────────────────
@@ -78,11 +114,13 @@ export function buildExportOptions(
   }
 
   // Bitcode (default false for modern Xcode)
-  opts.uploadBitcode = config.includeBitcode ?? false;
   opts.compileBitcode = config.includeBitcode ?? false;
 
-  // Symbols (default true)
-  opts.uploadSymbols = config.includeSymbols ?? true;
+  // Upload keys only apply to App Store Connect exports (fastlane gym parity)
+  if (legacyExportMethod(config.exportMethod) === "app-store") {
+    opts.uploadBitcode = config.includeBitcode ?? false;
+    opts.uploadSymbols = config.includeSymbols ?? true;
+  }
 
   if (config.destination) {
     opts.destination = config.destination;

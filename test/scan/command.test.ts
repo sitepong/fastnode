@@ -219,3 +219,36 @@ describe("buildTestCommand", () => {
     expect(args).toContain("-enableUndefinedBehaviorSanitizer");
   });
 });
+
+import { simulatorDestination } from "../../src/scan/command.js";
+
+describe("fastlane parity: devices, diagnostics, xcargs", () => {
+  it("turns 'Name (version)' into name=…,OS=…", () => {
+    expect(simulatorDestination("iPhone 16 (18.2)")).toBe("platform=iOS Simulator,name=iPhone 16,OS=18.2");
+    expect(simulatorDestination("iPad Pro 13-inch (M4) (17.5)")).toBe(
+      "platform=iOS Simulator,name=iPad Pro 13-inch (M4),OS=17.5",
+    );
+    expect(simulatorDestination("iPhone 16")).toBe("platform=iOS Simulator,name=iPhone 16");
+    expect(simulatorDestination("iPad Pro 13-inch (M4)")).toBe("platform=iOS Simulator,name=iPad Pro 13-inch (M4)");
+    const args = buildTestCommand({ scheme: "A", devices: ["iPhone 16 (18.2)"] });
+    expect(args).toContain("platform=iOS Simulator,name=iPhone 16,OS=18.2");
+  });
+
+  it("adds -collect-test-diagnostics", () => {
+    const args = buildTestCommand({ scheme: "A", collectTestDiagnostics: "never" });
+    const i = args.indexOf("-collect-test-diagnostics");
+    expect(args[i + 1]).toBe("never");
+    expect(buildTestCommand({ scheme: "A", collectTestDiagnostics: "on-failure" })).toContain("on-failure");
+    expect(buildTestCommand({ scheme: "A" })).not.toContain("-collect-test-diagnostics");
+    expect(() =>
+      buildTestCommand({ scheme: "A", collectTestDiagnostics: "always" as unknown as "never" }),
+    ).toThrow(/Invalid collectTestDiagnostics/);
+  });
+
+  it("keeps quoted xcargs together and accepts arrays", () => {
+    expect(buildTestCommand({ scheme: "A", xcargs: 'OTHER_SWIFT_FLAGS="$(inherited) -DX"' }).slice(-1)).toEqual([
+      "OTHER_SWIFT_FLAGS=$(inherited) -DX",
+    ]);
+    expect(buildTestCommand({ scheme: "A", xcargs: ["A=b c"] }).slice(-1)).toEqual(["A=b c"]);
+  });
+});

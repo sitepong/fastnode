@@ -25,8 +25,10 @@ const writeFileMock = vi.fn().mockResolvedValue(undefined);
 const unlinkMock = vi.fn().mockResolvedValue(undefined);
 const mkdtempMock = vi.fn().mockResolvedValue("/tmp/fastnode-key-abc");
 const rmMock = vi.fn().mockResolvedValue(undefined);
+const chmodMock = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("node:fs/promises", () => ({
+  chmod: (...args: unknown[]) => chmodMock(...args),
   writeFile: (...args: unknown[]) => writeFileMock(...args),
   unlink: (...args: unknown[]) => unlinkMock(...args),
   mkdtemp: (...args: unknown[]) => mkdtempMock(...args),
@@ -39,6 +41,10 @@ import {
   uploadToTestFlight,
   waitForProcessing,
   distributeToGroups,
+  addTester,
+  groupMatches,
+  betaReviewStateMessage,
+  EXTERNAL_BUILD_STATES,
   setChangelog,
   expireBuild,
 } from "../../src/pilot/index.js";
@@ -70,6 +76,16 @@ function createMockClient(overrides: Record<string, unknown> = {}): AppStoreConn
       updateLocalization: vi.fn().mockResolvedValue({}),
       expireBuild: vi.fn().mockResolvedValue(undefined),
       submitForBetaReview: vi.fn().mockResolvedValue(undefined),
+      getBetaDetail: vi.fn().mockResolvedValue({
+        id: "bd-1",
+        attributes: { externalBuildState: "READY_FOR_BETA_SUBMISSION" },
+      }),
+    },
+    betaTesters: {
+      findByEmail: vi.fn().mockResolvedValue(null),
+      list: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValue({ id: "tester-new" }),
+      addToBetaGroups: vi.fn().mockResolvedValue(undefined),
     },
     betaGroups: {
       listForApp: vi.fn().mockResolvedValue([]),
@@ -274,6 +290,7 @@ describe("Pilot", () => {
       });
 
       expect(result).toBe(validBuild);
+      expect((client.builds.list as ReturnType<typeof vi.fn>).mock.calls[0][0].maxItems).toBe(1);
     });
 
     it("throws when build state is FAILED", async () => {
@@ -423,6 +440,64 @@ describe("Pilot", () => {
     });
   });
 
+  // ── addTester ───────────────────────────────────────────────────────────
+
+  describe("addTester (fastlane 510da5c2a)", () => {
+    const groups = [
+      { id: "g1", attributes: { name: "Test Group" } },
+      { id: "g2", attributes: { name: "Second Group" } },
+      { id: "g3", attributes: { name: "Unrelated" } },
+    ];
+
+    it("creates a new tester with all matched groups (resource splits first + rest)", async () => {
+      const client = createMockClient();
+      (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue(groups);
+
+      const result = await addTester({
+        client,
+        appId: "app-1",
+        email: "t@example.com",
+        groups: ["Test Group", "g2"],
+      });
+
+      expect(client.betaTesters.create).toHaveBeenCalledWith({
+        email: "t@example.com",
+        firstName: undefined,
+        lastName: undefined,
+        betaGroupIds: ["g1", "g2"],
+      });
+      expect(result).toEqual({ testerId: "tester-new", created: true, groupIds: ["g1", "g2"] });
+    });
+
+    it("adds an existing tester only to groups they are missing", async () => {
+      const client = createMockClient();
+      (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue(groups);
+      (client.betaTesters.findByEmail as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "t-1" });
+      (client.betaTesters.list as ReturnType<typeof vi.fn>).mockImplementation(
+        async (p: { filter: { betaGroups: string } }) => (p.filter.betaGroups === "g1" ? [{ id: "t-1" }] : [])
+      );
+
+      const result = await addTester({ client, appId: "app-1", email: "t@example.com", groups: ["g1", "g2"] });
+
+      expect(client.betaTesters.create).not.toHaveBeenCalled();
+      expect(client.betaTesters.list).toHaveBeenCalledWith({
+        filter: { email: "t@example.com", betaGroups: "g1" },
+        limit: 1,
+      });
+      expect(client.betaTesters.addToBetaGroups).toHaveBeenCalledWith("t-1", ["g2"]);
+      expect(result.groupIds).toEqual(["g2"]);
+    });
+
+    it("sends no request when no group matches", async () => {
+      const client = createMockClient();
+      (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue(groups);
+      const result = await addTester({ client, appId: "app-1", email: "t@example.com", groups: ["Nope"] });
+      expect(result.testerId).toBeNull();
+      expect(client.betaTesters.findByEmail).not.toHaveBeenCalled();
+      expect(client.betaTesters.create).not.toHaveBeenCalled();
+    });
+  });
+
   // ── distributeToGroups ──────────────────────────────────────────────────
 
   describe("distributeToGroups", () => {
@@ -530,6 +605,7 @@ describe("Pilot", () => {
         expirePreviousBuilds: true,
       });
 
+      expect(client.builds.list).toHaveBeenCalledWith({ filter: { app: "app-1", expired: "false" }, maxItems: 50 });
       // Should expire build-1 and build-3 but NOT build-2 (current)
       expect(client.builds.expireBuild).toHaveBeenCalledWith("build-1");
       expect(client.builds.expireBuild).toHaveBeenCalledWith("build-3");
@@ -556,24 +632,99 @@ describe("Pilot", () => {
       expect(client.builds.submitForBetaReview).toHaveBeenCalledWith("build-1");
     });
 
-    it("does not throw when submitForBetaReview fails (already submitted)", async () => {
+    it("matches groups by name or id, once each (fastlane 4eadc9756)", async () => {
       const client = createMockClient();
       (client.builds.get as ReturnType<typeof vi.fn>).mockResolvedValue({
         id: "build-1",
         relationships: { app: { data: { id: "app-1" } } },
       });
-      (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue([]);
-      (client.builds.submitForBetaReview as ReturnType<typeof vi.fn>).mockRejectedValue(
-        new Error("Already submitted")
-      );
+      (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: "g1", attributes: { name: "Blue Man Group" } },
+        { id: "654", attributes: { name: "Other" } },
+      ]);
 
-      // Should not throw
-      await distributeToGroups({
+      const result = await distributeToGroups({
         client,
         buildId: "build-1",
-        groupNames: [],
-        submitForReview: true,
+        groupNames: ["Blue Man Group", "654", "g1"],
       });
+
+      expect(result).toEqual(["Blue Man Group", "654"]);
+      expect(client.betaGroups.addBuilds).toHaveBeenCalledWith("g1", ["build-1"]);
+      expect(client.betaGroups.addBuilds).toHaveBeenCalledWith("654", ["build-1"]);
+      expect(client.betaGroups.addBuilds).toHaveBeenCalledTimes(2);
+    });
+
+    const stateCases: Array<[string, string | null]> = [
+      ["PROCESSING", "Build build-1 cannot be submitted for beta review (external state: PROCESSING)"],
+      ["READY_FOR_BETA_TESTING", "Build build-1 cannot be submitted for beta review (external state: READY_FOR_BETA_TESTING)"],
+      ["IN_BETA_TESTING", "Build build-1 has already been approved for beta testing (external state: IN_BETA_TESTING)"],
+      ["BETA_APPROVED", "Build build-1 has already been approved for beta testing (external state: BETA_APPROVED)"],
+      ["WAITING_FOR_BETA_REVIEW", "Build build-1 has already been submitted for beta review (external state: WAITING_FOR_BETA_REVIEW)"],
+      ["IN_BETA_REVIEW", "Build build-1 has already been submitted for beta review (external state: IN_BETA_REVIEW)"],
+      ["BETA_REJECTED", "warning: Build build-1 was rejected during beta review (external state: BETA_REJECTED)"],
+      ["NOT_APPLICABLE", "Build build-1 cannot be submitted for beta review (external state: NOT_APPLICABLE)"],
+      ["READY_FOR_BETA_SUBMISSION", null],
+    ];
+    for (const [state, expected] of stateCases) {
+      it(`reads the external state first and handles ${state} (fastlane 23c8041f7)`, async () => {
+        const client = createMockClient();
+        (client.builds.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+          id: "build-1",
+          relationships: { app: { data: { id: "app-1" } } },
+        });
+        (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue([
+          { id: "g1", attributes: { name: "Testers" } },
+        ]);
+        (client.builds.getBetaDetail as ReturnType<typeof vi.fn>).mockResolvedValue({
+          id: "bd",
+          attributes: { externalBuildState: state },
+        });
+        const lines: string[] = [];
+
+        await distributeToGroups({
+          client,
+          buildId: "build-1",
+          groupNames: ["Testers"],
+          submitForReview: true,
+          log: (l) => lines.push(l),
+        });
+
+        expect(client.builds.getBetaDetail).toHaveBeenCalledWith("build-1");
+        expect(client.betaGroups.addBuilds).toHaveBeenCalledWith("g1", ["build-1"]);
+        if (expected) {
+          expect(client.builds.submitForBetaReview).not.toHaveBeenCalled();
+          expect(lines).toContain(expected);
+        } else {
+          expect(client.builds.submitForBetaReview).toHaveBeenCalledWith("build-1");
+        }
+      });
+    }
+
+    it("does not swallow a failed beta review submission", async () => {
+      const client = createMockClient();
+      (client.builds.get as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "build-1",
+        relationships: { app: { data: { id: "app-1" } } },
+      });
+      (client.betaGroups.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: "g1", attributes: { name: "Testers" } },
+      ]);
+      (client.builds.submitForBetaReview as ReturnType<typeof vi.fn>).mockRejectedValue(
+        new Error("Missing beta app review details")
+      );
+
+      await expect(
+        distributeToGroups({ client, buildId: "build-1", groupNames: ["Testers"], submitForReview: true })
+      ).rejects.toThrow("Missing beta app review details");
+    });
+
+    it("knows NOT_APPLICABLE and matches by id or name", () => {
+      expect(EXTERNAL_BUILD_STATES).toContain("NOT_APPLICABLE");
+      expect(groupMatches({ id: "1", attributes: { name: "A" } }, ["A"])).toBe(true);
+      expect(groupMatches({ id: "1", attributes: { name: "A" } }, ["1"])).toBe(true);
+      expect(groupMatches({ id: "1", attributes: { name: "A" } }, ["B"])).toBe(false);
+      expect(betaReviewStateMessage("BETA_REJECTED").level).toBe("important");
     });
 
     it("throws when appId cannot be determined from build", async () => {

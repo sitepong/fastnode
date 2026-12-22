@@ -1,7 +1,16 @@
+export interface SaveChangesOptions {
+  /** Files removed from the working directory whose removal is saved too. */
+  filesToDelete?: string[];
+}
+
 export interface StorageBackend {
   workingDirectory: string;
   download(): Promise<string>;
-  saveChanges(files: string[], message: string): Promise<void>;
+  /**
+   * Save `files` (and `filesToDelete`) to the remote. Throws when that fails.
+   * Leaves the working directory in place, so a run can save more later.
+   */
+  saveChanges(files: string[], message: string, options?: SaveChangesOptions): Promise<void>;
   cleanup(): Promise<void>;
 }
 

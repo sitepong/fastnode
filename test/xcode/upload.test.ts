@@ -4,6 +4,8 @@ import { EventEmitter } from "node:events";
 // Mock modules
 vi.mock("node:fs/promises", () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
+  chmod: vi.fn().mockResolvedValue(undefined),
+  rm: vi.fn().mockResolvedValue(undefined),
   unlink: vi.fn().mockResolvedValue(undefined),
   mkdtemp: vi.fn().mockResolvedValue("/tmp/fastnode-altool-XXXX"),
 }));
@@ -128,7 +130,8 @@ describe("uploadWithAltool", () => {
     expect(mockMkdtemp).toHaveBeenCalled();
     expect(mockWriteFile).toHaveBeenCalledWith(
       "/tmp/fastnode-altool-XXXX/AuthKey_KEY123.p8",
-      "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----"
+      "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n",
+      { mode: 0o600 }
     );
 
     // Check env has API_PRIVATE_KEYS_DIR
@@ -191,5 +194,42 @@ describe("uploadWithAltool", () => {
 
     expect(result.output).toContain("part1");
     expect(result.output).toContain("part2");
+  });
+});
+
+describe("uploadWithAltool parity", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    spawnMock = vi.fn();
+    mockMkdtemp.mockResolvedValue("/tmp/fastnode-altool-XXXX" as any);
+  });
+
+  it("treats a non-zero exit as success when altool says UPLOAD SUCCEEDED with no errors", async () => {
+    spawnMock.mockReturnValue(createMockProcess(1, "UPLOAD SUCCEEDED with no errors\n"));
+    const result = await uploadWithAltool({ filePath: "/a.ipa", apiKeyId: "K", apiIssuerId: "I" });
+    expect(result.success).toBe(true);
+  });
+
+  it("passes --api-key-subject user for an individual key", async () => {
+    spawnMock.mockReturnValue(createMockProcess(0));
+    await uploadWithAltool({ filePath: "/a.ipa", apiKeyId: "K" });
+    const args = spawnMock.mock.calls[0][1];
+    expect(args.slice(-6)).toEqual(["--apiKey", "K", "--apiIssuer", "K", "--api-key-subject", "user"]);
+  });
+
+  it("writes the key 0600 and rewraps a single-line body", async () => {
+    spawnMock.mockReturnValue(createMockProcess(0));
+    const body = "Q".repeat(100);
+    await uploadWithAltool({
+      filePath: "/a.ipa", apiKeyId: "K", apiIssuerId: "I",
+      apiPrivateKey: `-----BEGIN PRIVATE KEY-----\n${body}\n-----END PRIVATE KEY-----`,
+    });
+    const { chmod } = await import("node:fs/promises");
+    expect(mockWriteFile).toHaveBeenCalledWith(
+      "/tmp/fastnode-altool-XXXX/AuthKey_K.p8",
+      `-----BEGIN PRIVATE KEY-----\n${"Q".repeat(64)}\n${"Q".repeat(36)}\n-----END PRIVATE KEY-----\n`,
+      { mode: 0o600 }
+    );
+    expect(vi.mocked(chmod)).toHaveBeenCalledWith("/tmp/fastnode-altool-XXXX/AuthKey_K.p8", 0o600);
   });
 });

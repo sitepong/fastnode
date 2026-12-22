@@ -1,6 +1,6 @@
 {
   "name": "@sitepong/fastnode",
-  "version": "0.3.3",
+  "version": "0.4.0",
   "description": "A complete Node.js/TypeScript port of Fastlane — iOS & Android build automation, code signing, and app distribution",
   "type": "module",
   "main": "dist/index.cjs",

@@ -156,7 +156,7 @@ describe("produce module", () => {
       expect(SERVICE_NAME_TO_CAPABILITY.declared_age_range).toBe(
         "DECLARED_AGE_RANGE"
       );
-      expect(SERVICE_NAME_TO_CAPABILITY.driver_kit).toBe("DRIVERKIT");
+      expect(SERVICE_NAME_TO_CAPABILITY.driver_kit).toBe("DRIVERKIT_PUBLIC");
       expect(SERVICE_NAME_TO_CAPABILITY.car_play_audio_app).toBe(
         "CARPLAY_PLAYABLE_CONTENT"
       );
@@ -329,14 +329,49 @@ describe("produce module", () => {
       });
     });
 
-    it("ignores unknown service names", async () => {
+    it("refuses unknown service names before changing anything", async () => {
+      await expect(
+        enableServices({
+          client,
+          bundleIdId: "bid-1",
+          services: ["push_notification", "unknown_service", "game_center"],
+        })
+      ).rejects.toThrow("Unknown service(s): 'unknown_service'");
+
+      expect(client.capabilities.enable).not.toHaveBeenCalled();
+    });
+
+    it("refuses capabilities outside the API's CapabilityType before changing anything (fastlane b1bcabf79)", async () => {
+      await expect(
+        enableServices({
+          client,
+          bundleIdId: "bid-1",
+          services: ["push_notification", "app_attest", "driver_kit", "icloud"],
+        })
+      ).rejects.toThrow(
+        "Cannot modify 'app_attest', 'driver_kit' via the App Store Connect API key"
+      );
+      expect(client.capabilities.enable).not.toHaveBeenCalled();
+    });
+
+    it("validates setting values before enabling anything", async () => {
+      await expect(
+        enableServices({
+          client,
+          bundleIdId: "bid-1",
+          services: { push_notification: true, data_protection: "bogus" },
+        })
+      ).rejects.toThrow("Unknown value for data_protection");
+      expect(client.capabilities.enable).not.toHaveBeenCalled();
+    });
+
+    it("skips services set to false without validating them", async () => {
       await enableServices({
         client,
         bundleIdId: "bid-1",
-        services: ["push_notification", "unknown_service", "game_center"],
+        services: { push_notification: true, app_attest: false },
       });
-
-      expect(client.capabilities.enable).toHaveBeenCalledTimes(2);
+      expect(client.capabilities.enable).toHaveBeenCalledTimes(1);
     });
 
     it("handles empty services array", async () => {
@@ -354,6 +389,22 @@ describe("produce module", () => {
   // createApp
   // ──────────────────────────────────────────────────────────────────────────
   describe("createApp", () => {
+    it("refuses capabilities the API can't set before registering anything", async () => {
+      await expect(
+        createApp({
+          client,
+          bundleIdentifier: "com.test.app",
+          appName: "Test App",
+          enableServices: ["PUSH_NOTIFICATIONS", "DRIVERKIT_PUBLIC", "FAMILY_CONTROLS"],
+        })
+      ).rejects.toThrow("Cannot modify 'DRIVERKIT_PUBLIC', 'FAMILY_CONTROLS'");
+
+      expect(client.apps.findByBundleId).not.toHaveBeenCalled();
+      expect(client.bundleIds.create).not.toHaveBeenCalled();
+      expect(client.capabilities.enable).not.toHaveBeenCalled();
+      expect(client.apps.create).not.toHaveBeenCalled();
+    });
+
     it("returns existing app when it already exists", async () => {
       const existingApp = makeApp("app-existing", "com.test.app");
       (
@@ -477,6 +528,49 @@ describe("produce module", () => {
       });
 
       expect(client.capabilities.enable).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("DriverKit capability IDs (fastlane c2d441687)", () => {
+    it("maps every DriverKit service to the renamed portal ID", () => {
+      expect({
+        driver_kit: SERVICE_NAME_TO_CAPABILITY.driver_kit,
+        driver_kit_endpoint_security: SERVICE_NAME_TO_CAPABILITY.driver_kit_endpoint_security,
+        driver_kit_family_hid_device: SERVICE_NAME_TO_CAPABILITY.driver_kit_family_hid_device,
+        driver_kit_family_networking: SERVICE_NAME_TO_CAPABILITY.driver_kit_family_networking,
+        driver_kit_family_serial: SERVICE_NAME_TO_CAPABILITY.driver_kit_family_serial,
+        driver_kit_hid_event_service: SERVICE_NAME_TO_CAPABILITY.driver_kit_hid_event_service,
+        driver_kit_transport_hid: SERVICE_NAME_TO_CAPABILITY.driver_kit_transport_hid,
+      }).toEqual({
+        driver_kit: "DRIVERKIT_PUBLIC",
+        driver_kit_endpoint_security: "DRIVERKIT_ENDPOINT_SECURITY_PUB",
+        driver_kit_family_hid_device: "DRIVERKIT_FAMILY_HIDDEVICE_PUB",
+        driver_kit_family_networking: "DRIVERKIT_FAMILY_NETWORKING_PUB",
+        driver_kit_family_serial: "DRIVERKIT_FAMILY_SERIAL_PUB",
+        driver_kit_hid_event_service: "DRIVERKIT_FAMILY_HIDEVENTSERVICE_PUB",
+        driver_kit_transport_hid: "DRIVERKIT_TRANSPORT_HID_PUB",
+      });
+    });
+  });
+
+  describe("ASC_API_CAPABILITY_TYPES", () => {
+    it("has the API's 28 types, and agrees with fastlane's list of services an API key can't set", async () => {
+      const { ASC_API_CAPABILITY_TYPES } = await import("../../src/types/enums.js");
+      expect(ASC_API_CAPABILITY_TYPES).toHaveLength(28);
+      // fastlane's PORTAL_UNSUPPORTED_SERVICES (b1bcabf79), where fastnode maps them.
+      const portalOnly = [
+        "app_attest", "car_play_audio_app", "car_play_messaging_app", "car_play_navigation_app",
+        "car_play_voip_calling_app", "communication_notifications", "critical_alerts", "declared_age_range",
+        "driver_kit", "driver_kit_endpoint_security", "driver_kit_family_hid_device", "driver_kit_family_networking",
+        "driver_kit_family_serial", "driver_kit_hid_event_service", "driver_kit_transport_hid",
+        "extended_virtual_address_space", "family_controls", "file_provider_testing_mode", "fonts", "group_activities",
+        "health_kit_estimate_recalibration", "hls_interstitial_preview", "hotspot_helper", "managed_associated_domains",
+        "multitasking_camera_access", "music_kit", "sf_universal_link_api", "shazam_kit", "time_sensitive_notifications",
+        "vp9_decoder",
+      ];
+      for (const [service, type] of Object.entries(SERVICE_NAME_TO_CAPABILITY)) {
+        expect(ASC_API_CAPABILITY_TYPES.includes(type), service).toBe(!portalOnly.includes(service));
+      }
     });
   });
 });

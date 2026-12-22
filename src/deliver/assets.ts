@@ -9,6 +9,11 @@ import type {
 } from "../resources/app-asset-libraries.js";
 import type { PlacementTarget } from "../resources/app-asset-library-placements.js";
 import type { UploadOperation } from "../resources/app-screenshots.js";
+import {
+  ensureCustomProductPageLocalizations,
+  getCustomProductPage,
+  getEditableCustomProductPageVersion,
+} from "./custom-product-pages.js";
 import type {
   AppAssetLibraryAssetCategory,
   AppAssetLibraryAssetState,
@@ -252,6 +257,26 @@ interface PlannedFile {
   groups: string[];
 }
 
+/**
+ * Split file names into the ones to upload and the originals that have a
+ * framed copy (`<name>_framed.<ext>`, case-insensitive) beside them. Only
+ * originals with a framed sibling are skipped: devices frameit has no frame
+ * for keep their plain screenshots (fastlane ad12792f9, ac1c0902e). Names
+ * only, never parent folders.
+ */
+export function skipFramedOriginals(fileNames: string[]): { kept: string[]; skipped: string[] } {
+  const framedOriginals = new Set(
+    fileNames.filter((f) => /_framed\.[^.]+$/i.test(f)).map((f) => f.replace(/_framed\.[^.]+$/i, "").toLowerCase())
+  );
+  const kept: string[] = [];
+  const skipped: string[] = [];
+  for (const f of fileNames) {
+    if (framedOriginals.has(f.replace(/\.[^.]+$/, "").toLowerCase())) skipped.push(f);
+    else kept.push(f);
+  }
+  return { kept, skipped };
+}
+
 async function listFiles(dir: string): Promise<string[]> {
   return (await readdir(dir)).filter((f) => !f.startsWith(".")).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
 }
@@ -266,7 +291,8 @@ async function planLocale(
   refData: AppAssetLibraryRefDatumAttributes,
   feature: AppAssetLibraryFeature,
   folders: Record<string, AppAssetLibraryPlacementType>,
-  warn: (line: string) => void
+  warn: (line: string) => void,
+  log: (line: string) => void = () => {}
 ): Promise<PlannedFile[]> {
   const planned: PlannedFile[] = [];
   for (const [folder, placementType] of Object.entries(folders)) {
@@ -275,18 +301,26 @@ async function planLocale(
     const known = new Set(groupsForFeature(refData, feature, placementType));
 
     const entries: Array<{ filePath: string; group?: string }> = [];
-    for (const entry of await listFiles(typeDir)) {
+    const unframed = (dir: string, names: string[]) => {
+      const { kept, skipped } = skipFramedOriginals(names);
+      for (const f of skipped) log(`${relative(localeDir, join(dir, f))}: has a framed copy — skipped`);
+      return kept;
+    };
+    const typeEntries = await listFiles(typeDir);
+    const typeFiles: string[] = [];
+    for (const entry of typeEntries) {
       const full = join(typeDir, entry);
       if (await isDir(full)) {
         if (!known.has(entry)) {
           warn(`${relative(localeDir, full)}: "${entry}" is not a ${placementType} placement group for ${feature} — skipped`);
           continue;
         }
-        for (const f of await listFiles(full)) entries.push({ filePath: join(full, f), group: entry });
+        for (const f of unframed(full, await listFiles(full))) entries.push({ filePath: join(full, f), group: entry });
       } else {
-        entries.push({ filePath: full });
+        typeFiles.push(entry);
       }
     }
+    for (const f of unframed(typeDir, typeFiles)) entries.push({ filePath: join(typeDir, f) });
 
     for (const { filePath, group } of entries) {
       const ext = extname(filePath).toLowerCase();
@@ -335,6 +369,10 @@ export interface PlaceAssetsResult {
   placed: number;
   removed: number;
   warnings: string[];
+  /** Files (relative to assetsPath) that failed twice and were skipped. */
+  failed: string[];
+  /** Custom product page version placed on, with `customProductPageId`. */
+  customProductPageVersionId?: string;
 }
 
 /**
@@ -356,12 +394,18 @@ export async function uploadAssetLibrary(options: {
   folders?: Record<string, AppAssetLibraryPlacementType>;
   /** Treat files directly under `<locale>/` as this placement type (legacy screenshots layout). */
   rootPlacementType?: AppAssetLibraryPlacementType;
+  /**
+   * Place on a custom product page instead of the App Store version: the
+   * page's newest editable version, adding any locale folder the page lacks
+   * (fastlane 0c07bb5dc). `versionId` is ignored when set.
+   */
+  customProductPageId?: string;
   log?: (line: string) => void;
 }): Promise<PlaceAssetsResult> {
   const { client } = options;
   const log = options.log ?? (() => {});
-  const feature: AppAssetLibraryFeature = "APP_STORE_VERSIONS";
-  const result: PlaceAssetsResult = { uploaded: 0, reused: 0, placed: 0, removed: 0, warnings: [] };
+  const feature: AppAssetLibraryFeature = options.customProductPageId ? "CUSTOM_PRODUCT_PAGES" : "APP_STORE_VERSIONS";
+  const result: PlaceAssetsResult = { uploaded: 0, reused: 0, placed: 0, removed: 0, warnings: [], failed: [] };
   const warn = (line: string) => {
     result.warnings.push(line);
     log(`warning: ${line}`);
@@ -370,7 +414,7 @@ export async function uploadAssetLibrary(options: {
   const [library, refData, localizations] = await Promise.all([
     client.appAssetLibraries.getForApp(options.appId),
     client.appAssetLibraries.refData({ features: [feature] }),
-    client.appStoreVersions.getLocalizations(options.versionId),
+    placementTargets(options, log, (v) => (result.customProductPageVersionId = v)),
   ]);
   const folders = { ...(options.folders ?? ASSET_FOLDERS) };
   if (options.rootPlacementType) folders["."] = options.rootPlacementType;
@@ -399,11 +443,10 @@ export async function uploadAssetLibrary(options: {
     return uploads.get(key)!;
   };
 
-  for (const loc of localizations) {
-    const localeDir = join(options.assetsPath, loc.attributes.locale);
+  for (const { locale, target } of localizations) {
+    const localeDir = join(options.assetsPath, locale);
     if (!existsSync(localeDir)) continue;
-    const target: PlacementTarget = { kind: "appStoreVersionLocalization", id: loc.id };
-    const plan = await planLocale(localeDir, refData, feature, folders, warn);
+    const plan = await planLocale(localeDir, refData, feature, folders, warn, log);
 
     // Group the plan by (type, group) so limits, overwrite and ordering apply per slot.
     const slots = new Map<string, { placementType: AppAssetLibraryPlacementType; group: string; files: string[] }>();
@@ -416,7 +459,7 @@ export async function uploadAssetLibrary(options: {
     }
 
     for (const slot of slots.values()) {
-      const where = `${loc.attributes.locale} ${slot.placementType} ${slot.group}`;
+      const where = `${locale} ${slot.placementType} ${slot.group}`;
       const max = maxCountFor(refData, feature, slot.placementType, slot.group);
       if (max !== undefined && slot.files.length > max) {
         warn(`${where}: ${slot.files.length} files but Apple allows ${max} — keeping the first ${max}`);
@@ -439,16 +482,33 @@ export async function uploadAssetLibrary(options: {
 
       const ours: string[] = [];
       for (const filePath of slot.files) {
-        const asset = await uploadOnce(filePath, slot.placementType);
-        if (keptAssetIds.has(asset.id)) continue;
-        const placement = await client.appAssetLibraryPlacements.create({
-          placementType: slot.placementType,
-          placementGroup: slot.group,
-          ...(asset.kind === "image" ? { imageId: asset.id } : { videoId: asset.id }),
-          target,
-        });
-        ours.push(placement.id);
-        result.placed++;
+        // One file failing (a 500 from ASC, a processing error) must not end
+        // the run: warn, try it once more, then go on (fastlane f07ea36d7).
+        const placeFile = async () => {
+          const asset = await uploadOnce(filePath, slot.placementType);
+          if (keptAssetIds.has(asset.id)) return;
+          const placement = await client.appAssetLibraryPlacements.create({
+            placementType: slot.placementType,
+            placementGroup: slot.group,
+            ...(asset.kind === "image" ? { imageId: asset.id } : { videoId: asset.id }),
+            target,
+          });
+          ours.push(placement.id);
+          result.placed++;
+        };
+        const name = relative(options.assetsPath, filePath);
+        try {
+          await placeFile();
+        } catch (err) {
+          warn(`${where}: couldn't upload ${name}: ${errorMessage(err)} — retrying`);
+          uploads.delete(`${filePath}|${categoryFor(slot.placementType)}`);
+          try {
+            await placeFile();
+          } catch (retryErr) {
+            warn(`${where}: couldn't upload ${name}: ${errorMessage(retryErr)} — skipped`);
+            result.failed.push(name);
+          }
+        }
       }
       log(`${where}: placed ${ours.length}${kept.length ? `, kept ${kept.length}` : ""}`);
 
@@ -463,6 +523,38 @@ export async function uploadAssetLibrary(options: {
     }
   }
   return result;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** The localizations to place on: the App Store version's, or a custom product page version's. */
+async function placementTargets(
+  options: { client: AppStoreConnectClient; appId: string; versionId: string; assetsPath: string; customProductPageId?: string },
+  log: (line: string) => void,
+  setCppVersion: (id: string) => void
+): Promise<Array<{ locale: string; target: PlacementTarget }>> {
+  const { client } = options;
+  if (!options.customProductPageId) {
+    const locs = await client.appStoreVersions.getLocalizations(options.versionId);
+    return locs.map((l) => ({ locale: l.attributes.locale, target: { kind: "appStoreVersionLocalization", id: l.id } }));
+  }
+  const page = await getCustomProductPage(client, options.customProductPageId.trim(), options.appId);
+  const version = await getEditableCustomProductPageVersion(client, page);
+  setCppVersion(version.id);
+  log(
+    `Custom Product Page '${page.attributes.name ?? page.id}' version ${version.attributes.version} (${version.attributes.state})`
+  );
+  const localeDirs: string[] = [];
+  for (const entry of await listFiles(options.assetsPath)) {
+    if (await isDir(join(options.assetsPath, entry))) localeDirs.push(entry);
+  }
+  const locs = await ensureCustomProductPageLocalizations(client, version.id, localeDirs);
+  return locs.map((l) => ({
+    locale: l.attributes.locale,
+    target: { kind: "appCustomProductPageLocalization", id: l.id },
+  }));
 }
 
 function placementAssetId(p: { relationships?: Record<string, { data: unknown }> }): string | undefined {

@@ -1,5 +1,5 @@
-import { join, extname } from "node:path";
-import { readdir, readFile, writeFile } from "node:fs/promises";
+import { join, extname, basename } from "node:path";
+import { readdir, readFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import type { AppStoreConnectClient } from "../client/index.js";
 import type { CertificateType, ProfileType } from "../types/index.js";
@@ -7,6 +7,7 @@ import type { CertResult } from "../cert/cert.js";
 import type { SighResult } from "../sigh/index.js";
 import { createStorage, type StorageMode } from "./storage/index.js";
 import { decryptFiles, encryptFiles } from "./encryption.js";
+import { parseCertificateExpiry } from "../cert/expiry.js";
 export { encrypt, decrypt, encryptV2, decryptV2, decryptV1, encryptFiles, decryptFiles } from "./encryption.js";
 
 export interface MatchOptions {
@@ -40,6 +41,22 @@ export interface MatchOptions {
   keychainPassword?: string;
   teamId?: string;
   platform?: "ios" | "macos" | "tvos" | "catalyst";
+  /**
+   * Replace an expired certificate in storage with a new one (opt-in, as in
+   * fastlane 20f68fd02). The old certificate is removed from storage but not
+   * revoked on the Developer Portal.
+   */
+  renewExpiredCerts?: boolean;
+  /**
+   * With `renewExpiredCerts`, also replace a certificate that expires within
+   * this many days (fastlane 0954e637c). Default 0.
+   */
+  renewCertsDaysBeforeExpiry?: number;
+  /**
+   * Use the stored certificate (and key) with this id — the file name without
+   * extension — instead of the last one found (fastlane c584b8ebb).
+   */
+  certificateId?: string;
 }
 
 export interface MatchResult {
@@ -99,8 +116,9 @@ function profileSubdir(type: MatchOptions["type"]): string {
 }
 
 export async function syncSigningAssets(
-  options: MatchOptions
+  matchOptions: MatchOptions
 ): Promise<MatchResult> {
+  let options = matchOptions;
   const password = options.password ?? process.env.MATCH_PASSWORD ?? "";
   if (!password) {
     throw new Error("Match password is required. Set MATCH_PASSWORD or pass password option.");
@@ -131,84 +149,166 @@ export async function syncSigningAssets(
 
   const certificates: CertResult[] = [];
   const profiles: SighResult[] = [];
-  const filesToCommit: string[] = [];
+  let filesToCommit: string[] = [];
+  let filesToDelete: string[] = [];
 
   const certDir = join(workDir, "certs", certSubdir(options.type));
   const profileDir = join(workDir, "profiles", profileSubdir(options.type));
 
-  for (const appId of options.appIdentifiers) {
-    // Check for existing certificate
-    let certResult: CertResult | null = null;
-    const certFiles = existsSync(certDir) ? await findFilesWithExt(certDir, ".cer") : [];
-
-    if (certFiles.length > 0 && !options.force) {
-      // Use existing cert from storage
-      const certContent = await readFile(certFiles[0]);
-      certResult = {
-        certificate: null as any, // Stored cert doesn't have full API object
-        privateKey: "",
-        certificateContent: certContent,
-        certPath: certFiles[0],
-      };
-    } else if (!options.readonly) {
-      // Generate new cert
-      const { createCertificate } = await import("../cert/cert.js");
-      certResult = await createCertificate({
-        client: options.client,
-        type: certTypeForMatch(options.type, options.platform),
-        outputDir: certDir,
-        keychainPath: options.keychainName,
-        keychainPassword: options.keychainPassword,
-      });
-      if (certResult.certPath) filesToCommit.push(certResult.certPath);
-      if (certResult.p12Path) filesToCommit.push(certResult.p12Path);
-    }
-
-    if (certResult) certificates.push(certResult);
-
-    // Check for existing profile
-    const profileFiles = existsSync(profileDir) ? await findFilesWithExt(profileDir, ".mobileprovision") : [];
-    const matchingProfile = profileFiles.find((f) => f.includes(appId));
-
-    if (matchingProfile && !options.force) {
-      const profileContent = await readFile(matchingProfile);
-      profiles.push({
-        profile: null as any,
-        profileContent,
-        uuid: "",
-        name: "",
-        filePath: matchingProfile,
-      });
-    } else if (!options.readonly) {
-      // Generate new profile
-      const { createProfile } = await import("../sigh/index.js");
-      const profileType = profileTypeForMatch(options.type, options.platform);
-      const sighResult = await createProfile({
-        client: options.client,
-        bundleIdentifier: appId,
-        profileType,
-        outputDir: profileDir,
-        skipInstall: false,
-      });
-      if (sighResult.filePath) filesToCommit.push(sighResult.filePath);
-      profiles.push(sighResult);
-    }
-  }
-
-  // Encrypt and save changes
-  if (filesToCommit.length > 0 && !options.readonly) {
+  /**
+   * Save pending changes right away, before anything else can fail, so the
+   * storage never lags behind a certificate Apple has already issued
+   * (fastlane d6c0e95bd). The working directory is handed back decrypted.
+   */
+  const saveChangesNow = async (message: string): Promise<void> => {
+    if (options.readonly) return;
+    if (filesToCommit.length === 0 && filesToDelete.length === 0) return;
     await encryptFiles(workDir, password);
-    // Mirror Fastlane's match commit message: `[fastlane-match] Updated
-    // {type} and profile for {appId}` — adapted for fastnode and multiple
-    // app identifiers.
-    const appList = options.appIdentifiers.join(", ");
-    const message = `[fastlane-match] Updated ${options.type} and profile for ${appList}`;
-    await storage.saveChanges(filesToCommit, message);
-  }
+    try {
+      await storage.saveChanges(filesToCommit, message, { filesToDelete });
+    } finally {
+      await decryptFiles(workDir, password);
+    }
+    filesToCommit = [];
+    filesToDelete = [];
+  };
 
-  await storage.cleanup();
+  try {
+    for (const appId of options.appIdentifiers) {
+      // Check for existing certificate
+      let certResult: CertResult | null = null;
+      const certFiles = existsSync(certDir) ? await findFilesWithExt(certDir, ".cer") : [];
+      let renewed = false;
+
+      // Replace an expired (or soon expiring) certificate, when asked to.
+      if (
+        options.renewExpiredCerts &&
+        certFiles.length > 0 &&
+        !options.readonly &&
+        !options.force
+      ) {
+        const certPath = selectCertOrKey(certFiles, options.certificateId);
+        const days = options.renewCertsDaysBeforeExpiry ?? 0;
+        const expiry = parseCertificateExpiry((await readFile(certPath)).toString("base64"));
+        if (expiry) {
+          const msLeft = new Date(expiry.notAfter).getTime() - Date.now();
+          const expired = msLeft <= 0;
+          const expiresSoon = days > 0 && msLeft < days * 24 * 60 * 60 * 1000;
+          if (expired || expiresSoon) {
+            const id = basename(certPath, ".cer");
+            for (const ext of [".cer", ".p12", ".key"]) {
+              const path = join(certDir, `${id}${ext}`);
+              if (ext === ".cer" || existsSync(path)) {
+                await rm(path, { force: true });
+                filesToDelete.push(path);
+              }
+            }
+            renewed = true;
+          }
+        }
+      }
+
+      if (certFiles.length > 0 && !options.force && !renewed) {
+        // Use existing cert from storage
+        const certPath = selectCertOrKey(certFiles, options.certificateId);
+        const certContent = await readFile(certPath);
+        const keyFiles = existsSync(certDir) ? await findFilesWithExt(certDir, ".p12") : [];
+        const id = basename(certPath, ".cer");
+        const p12Path = keyFiles.find((f) => basename(f, ".p12") === id);
+        if (options.certificateId && !p12Path) {
+          throw new Error(`No certificate or key found for certificateId '${options.certificateId}'`);
+        }
+        certResult = {
+          certificate: null as any, // Stored cert doesn't have full API object
+          privateKey: "",
+          certificateContent: certContent,
+          certPath,
+          ...(p12Path ? { p12Path } : {}),
+        };
+      } else if (!options.readonly) {
+        // Generate new cert. Always a new one: a certificate already on the
+        // portal is of no use without its private key, which only storage has.
+        const { createCertificate } = await import("../cert/cert.js");
+        certResult = await createCertificate({
+          client: options.client,
+          type: certTypeForMatch(options.type, options.platform),
+          outputDir: certDir,
+          keychainPath: options.keychainName,
+          keychainPassword: options.keychainPassword,
+          force: true,
+        });
+        // A renewed certificate replaces the old one for later app ids too.
+        if (renewed && options.certificateId && certResult.certificate?.id) {
+          options = { ...options, certificateId: certResult.certificate.id };
+        }
+        if (certResult.certPath) filesToCommit.push(certResult.certPath);
+        if (certResult.p12Path) filesToCommit.push(certResult.p12Path);
+        else if (certResult.keyPath) filesToCommit.push(certResult.keyPath);
+
+        // Commit the new certificate and key before creating the profile.
+        await saveChangesNow(
+          `[fastlane-match] Updated ${options.type} certificate ${certResult.certificate?.id ?? ""}`.trimEnd()
+        );
+      }
+
+      if (certResult) certificates.push(certResult);
+
+      // Check for existing profile
+      const profileFiles = existsSync(profileDir) ? await findFilesWithExt(profileDir, ".mobileprovision") : [];
+      const matchingProfile = profileFiles.find((f) => f.includes(appId));
+
+      if (matchingProfile && !options.force) {
+        const profileContent = await readFile(matchingProfile);
+        profiles.push({
+          profile: null as any,
+          profileContent,
+          uuid: "",
+          name: "",
+          filePath: matchingProfile,
+        });
+      } else if (!options.readonly) {
+        // Generate new profile
+        const { createProfile } = await import("../sigh/index.js");
+        const profileType = profileTypeForMatch(options.type, options.platform);
+        const sighResult = await createProfile({
+          client: options.client,
+          bundleIdentifier: appId,
+          profileType,
+          outputDir: profileDir,
+          skipInstall: false,
+        });
+        if (sighResult.filePath) filesToCommit.push(sighResult.filePath);
+        profiles.push(sighResult);
+      }
+    }
+
+    // Encrypt and save changes
+    if ((filesToCommit.length > 0 || filesToDelete.length > 0) && !options.readonly) {
+      await encryptFiles(workDir, password);
+      // Mirror Fastlane's match commit message: `[fastlane-match] Updated
+      // {type} and profile for {appId}` — adapted for fastnode and multiple
+      // app identifiers.
+      const appList = options.appIdentifiers.join(", ");
+      const message = `[fastlane-match] Updated ${options.type} and profile for ${appList}`;
+      await storage.saveChanges(filesToCommit, message, { filesToDelete });
+    }
+  } finally {
+    await storage.cleanup();
+  }
 
   return { certificates, profiles };
+}
+
+/**
+ * The certificate (or key) to use: the one named `certificateId` when given
+ * (an error if there is none), otherwise the last one found.
+ */
+export function selectCertOrKey(paths: string[], certificateId?: string): string {
+  const id = certificateId?.trim();
+  if (!id) return paths[paths.length - 1];
+  const found = paths.find((p) => basename(p, extname(p)) === id);
+  if (found) return found;
+  throw new Error(`No certificate or key found for certificateId '${id}'`);
 }
 
 async function findFilesWithExt(dir: string, ext: string): Promise<string[]> {

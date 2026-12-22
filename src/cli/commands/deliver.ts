@@ -19,6 +19,11 @@ export function createDeliverCommand(): Command {
     .option("--overwrite-assets", "Replace existing placements in each slot that gets new files")
     .option("--skip-assets", "Skip asset library upload")
     .option("--app-version <version>", "App version string")
+    .option(
+      "--custom-product-page-id <id>",
+      "Upload the screenshots to this Custom Product Page ('Product Page ID' in App Store Connect). Only screenshots are uploaded: metadata, binary and submission are skipped",
+      process.env.DELIVER_CUSTOM_PRODUCT_PAGE_ID
+    )
     .action(async (opts) => {
       const { resolveClientFromEnv } = await import("../options.js");
       const { uploadToAppStore } = await import("../../deliver/index.js");
@@ -42,6 +47,7 @@ export function createDeliverCommand(): Command {
         useAssetLibrary: opts.assetLibrary,
         overwriteAssets: opts.overwriteAssets,
         skipAssets: opts.skipAssets,
+        customProductPageId: opts.customProductPageId,
         onOutput: (chunk) => process.stdout.write(chunk),
       });
 

@@ -85,7 +85,10 @@ export class ProfilesResource {
           },
           relationships,
         },
-      }
+      },
+      // Sent once: a 5xx can follow a profile Apple already made, and a
+      // resend then fails on the duplicate name (fastlane 6ca648a66).
+      { retry: false }
     );
     return response.data;
   }

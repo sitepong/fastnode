@@ -101,6 +101,33 @@ describe("loadMetadata", () => {
     mockDirs.clear();
   });
 
+  it("treats default/ as a fallback, never as a locale (fastlane 8316fa05c)", async () => {
+    setupMetadataDir(BASE_PATH, {
+      locales: {
+        default: {
+          "release_notes.txt": "from default",
+          "keywords.txt": "default,kw",
+        },
+        "en-US": { "keywords.txt": "en,kw", "description.txt": "English" },
+        "de-DE": {},
+      },
+    });
+
+    const result = await loadMetadata(BASE_PATH);
+    expect(result.localizations.map((l) => l.locale).sort()).toEqual(["de-DE", "en-US"]);
+    expect(result.defaults).toEqual({ releaseNotes: "from default", keywords: "default,kw" });
+    const en = result.localizations.find((l) => l.locale === "en-US")!;
+    expect(en).toEqual({ locale: "en-US", description: "English", keywords: "en,kw", releaseNotes: "from default" });
+    const de = result.localizations.find((l) => l.locale === "de-DE")!;
+    expect(de).toEqual({ locale: "de-DE", releaseNotes: "from default", keywords: "default,kw" });
+  });
+
+  it("has no defaults without a default/ folder", async () => {
+    setupMetadataDir(BASE_PATH, { locales: { "en-US": { "description.txt": "x" } } });
+    const result = await loadMetadata(BASE_PATH);
+    expect(result.defaults).toBeUndefined();
+  });
+
   it("loads all metadata fields for a locale", async () => {
     setupMetadataDir(BASE_PATH, {
       locales: {

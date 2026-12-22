@@ -35,6 +35,35 @@ export class RateLimitError extends AppStoreConnectError {
   }
 }
 
+/**
+ * Per-request retry control. Mirrors fastlane's `post(url, body, tries:)`
+ * (spaceship 6ca648a66 / 5a3b1a97e): Apple can answer a 5xx after it has
+ * already processed a POST, so resending it creates a duplicate (a second
+ * certificate, a second profile) or is refused. Pass `retry: false` (or
+ * `tries: 1`) for requests that must be sent at most once. A 401 token
+ * refresh and a 429 back-off still resend, because Apple refused those
+ * requests without processing them.
+ */
+export interface RetryOptions {
+  /** `false` sends the request once: a 5xx fails at once. Default `true`. */
+  retry?: boolean;
+  /** Total attempts for 5xx errors (default 6: one try plus five retries). */
+  tries?: number;
+}
+
+/** Caps how many items `all`/`paginate` read, separately from the page size. */
+export interface PaginateOptions {
+  /**
+   * Stop after this many items, without fetching further pages. Mirrors
+   * fastlane's `Response#models_up_to` (dfce6e20e): `limit` on the API is the
+   * page size, so `limit: 1` alone still walks every page.
+   */
+  maxItems?: number;
+}
+
+/** The App Store Connect API's largest `limit` (page size). */
+export const MAX_PAGE_SIZE = 200;
+
 export class RequestClient {
   private baseUrl: string;
   private tokenManager: TokenManager;
@@ -44,8 +73,12 @@ export class RequestClient {
     this.baseUrl = enterprise ? ENTERPRISE_BASE : PRODUCTION_BASE;
   }
 
-  async request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  async request<T>(path: string, options: RequestOptions & RetryOptions = {}): Promise<T> {
     const { method = "GET", body, params, headers: extraHeaders } = options;
+    // Attempts allowed for a 5xx: one try plus MAX_RETRIES retries by default.
+    const serverErrorTries =
+      options.retry === false ? 1 : Math.max(1, Math.min(options.tries ?? MAX_RETRIES + 1, MAX_RETRIES + 1));
+    let serverErrorAttempts = 0;
 
     let url = `${this.baseUrl}${path}`;
     if (params) {
@@ -111,6 +144,8 @@ export class RequestClient {
 
       // Parse error body early so we can inspect it for 403/502 special cases.
       const errorBody = await res.json().catch(() => null);
+      if (res.status >= 500) serverErrorAttempts++;
+      const mayRetryServerError = serverErrorAttempts < serverErrorTries && attempt < MAX_RETRIES;
       const errors = (errorBody as JsonApiErrorResponse)?.errors || [];
 
       // Handle 403 — detect missing/expired program license agreement.
@@ -130,7 +165,7 @@ export class RequestClient {
 
       // Handle 502 — special-case "Could not process this request" retry.
       // Mirrors api_client.rb's BadGatewayError branch (issue fastlane#19264).
-      if (res.status === 502 && attempt < MAX_RETRIES) {
+      if (res.status === 502 && mayRetryServerError) {
         const bodyText = errorBody ? JSON.stringify(errorBody) : "";
         if (bodyText.includes("Could not process this request")) {
           const backoff = Math.min(
@@ -142,8 +177,9 @@ export class RequestClient {
         }
       }
 
-      // Handle 5xx — retry with exponential backoff
-      if (res.status >= 500 && attempt < MAX_RETRIES) {
+      // Handle 5xx — retry with exponential backoff, every method included
+      // (fastlane retries POSTs too), unless the caller asked for one try.
+      if (res.status >= 500 && mayRetryServerError) {
         const backoff = Math.min(
           INITIAL_BACKOFF_MS * Math.pow(2, attempt),
           MAX_BACKOFF_MS
@@ -165,8 +201,8 @@ export class RequestClient {
     return this.request<T>(path, { method: "GET", params });
   }
 
-  async post<T>(path: string, body: unknown): Promise<T> {
-    return this.request<T>(path, { method: "POST", body });
+  async post<T>(path: string, body: unknown, options: RetryOptions = {}): Promise<T> {
+    return this.request<T>(path, { method: "POST", body, ...options });
   }
 
   async patch<T>(path: string, body: unknown): Promise<T> {
@@ -218,14 +254,28 @@ export class RequestClient {
     return this.get<JsonApiListResponse<T>>(path, queryParams);
   }
 
-  async *paginate<T>(path: string, params: ListParams = {}): AsyncGenerator<T, void, undefined> {
+  async *paginate<T>(
+    path: string,
+    params: ListParams = {},
+    options: PaginateOptions = {}
+  ): AsyncGenerator<T, void, undefined> {
     let cursor: string | undefined = params.cursor;
+    const maxItems = options.maxItems;
+    if (maxItems !== undefined && maxItems <= 0) return;
+    // Ask for no bigger a page than the cap needs.
+    const pageParams: ListParams =
+      maxItems !== undefined
+        ? { ...params, limit: Math.min(params.limit ?? MAX_PAGE_SIZE, maxItems, MAX_PAGE_SIZE) }
+        : params;
+    let yielded = 0;
 
     while (true) {
-      const response = await this.list<T>(path, { ...params, cursor });
+      const response = await this.list<T>(path, { ...pageParams, cursor });
 
       for (const item of response.data) {
         yield item;
+        yielded++;
+        if (maxItems !== undefined && yielded >= maxItems) return;
       }
 
       // Check for next page
@@ -239,9 +289,9 @@ export class RequestClient {
     }
   }
 
-  async all<T>(path: string, params: ListParams = {}): Promise<T[]> {
+  async all<T>(path: string, params: ListParams = {}, options: PaginateOptions = {}): Promise<T[]> {
     const results: T[] = [];
-    for await (const item of this.paginate<T>(path, params)) {
+    for await (const item of this.paginate<T>(path, params, options)) {
       results.push(item);
     }
     return results;

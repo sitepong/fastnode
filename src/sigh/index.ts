@@ -85,7 +85,10 @@ function certificateTypesForProfile(
     case "MAC_APP_INHOUSE":
       return ["MAC_APP_DISTRIBUTION"];
     case "MAC_APP_DIRECT":
-      return ["DEVELOPER_ID_APPLICATION"];
+    case "MAC_CATALYST_APP_DIRECT":
+      // Apple's API can't filter G2 certificates separately, so ask for both
+      // and dedupe by id (fastlane 321d1b1e4, #29784).
+      return ["DEVELOPER_ID_APPLICATION", "DEVELOPER_ID_APPLICATION_G2"];
     default:
       return ["IOS_DISTRIBUTION"];
   }
@@ -175,9 +178,13 @@ export async function createProfile(
       filter: { certificateType: certTypes },
     });
     const now = new Date();
-    const validCerts = certs.filter(
-      (c) => new Date(c.attributes.expirationDate) > now
-    );
+    const seen = new Set<string>();
+    const validCerts = certs.filter((c) => {
+      // The G2 query also returns DEVELOPER_ID_APPLICATION certificates.
+      if (seen.has(c.id)) return false;
+      seen.add(c.id);
+      return new Date(c.attributes.expirationDate) > now;
+    });
     if (validCerts.length === 0) {
       throw new Error(
         `No valid certificates found of type ${certTypes.join(", ")}. Create one first with cert.createCertificate().`
@@ -266,12 +273,15 @@ export async function downloadProfile(
  * Profiles/`; writing to both keeps old and new Xcodes happy without needing
  * to detect the installed Xcode version.
  *
- * Returns the legacy path as the primary install location.
+ * Returns the legacy path as the primary install location, or null when
+ * not on macOS, where installing is skipped.
  */
 export async function installProfile(
   profileContent: Buffer,
   uuid: string
-): Promise<string> {
+): Promise<string | null> {
+  // The profile directories exist only on macOS (fastlane 6e99a926e).
+  if (process.platform !== "darwin") return null;
   const legacyDir = join(
     homedir(),
     "Library",

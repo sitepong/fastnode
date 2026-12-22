@@ -1,9 +1,8 @@
 import * as x509 from "@peculiar/x509";
 import { webcrypto, generateKeyPairSync } from "node:crypto";
-import { execSync } from "node:child_process";
-import { writeFileSync, readFileSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore — node-forge ships its own types but not ESM-friendly
+import forge from "node-forge";
 
 // Register the Node.js crypto provider.
 x509.cryptoProvider.set(webcrypto as unknown as Parameters<typeof x509.cryptoProvider.set>[0]);
@@ -16,7 +15,8 @@ function toPem(header: string, der: Buffer): string {
 }
 
 /**
- * Generate EC P-256 CSR — used by App Store Connect API (JWT auth).
+ * Generate EC P-256 CSR. Apple requires an EC key for APPLE_PAY (payment
+ * processing) certificates; see `generateCSRForCertificateType`.
  */
 export async function generateCSR(): Promise<{ csr: string; privateKey: string }> {
   const algorithm = { name: "ECDSA", namedCurve: "P-256" } as const;
@@ -38,6 +38,9 @@ export async function generateCSR(): Promise<{ csr: string; privateKey: string }
 /**
  * Generate RSA 2048 CSR — required by Apple Developer Portal (session auth).
  * Matches Fastlane's create_certificate_signing_request which uses RSA 2048.
+ *
+ * Built in-process with node-forge: no openssl, and no private key written
+ * to a predictable path in the shared tmpdir (fastlane ce16a0bdb).
  */
 export function generateRSACSR(): { csr: string; privateKey: string } {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", {
@@ -46,17 +49,24 @@ export function generateRSACSR(): { csr: string; privateKey: string } {
     publicKeyEncoding: { type: "spki", format: "pem" },
   });
 
-  // Generate CSR using openssl (Node crypto doesn't have native CSR generation for RSA)
-  const keyPath = join(tmpdir(), `fastnode-rsa-${Date.now()}.pem`);
-  const csrPath = join(tmpdir(), `fastnode-rsa-${Date.now()}.csr`);
+  const request = forge.pki.createCertificationRequest();
+  request.publicKey = forge.pki.publicKeyFromPem(publicKey);
+  request.setSubject([{ name: "commonName", value: "PEM" }]);
+  request.sign(forge.pki.privateKeyFromPem(privateKey), forge.md.sha256.create());
 
-  try {
-    writeFileSync(keyPath, privateKey);
-    execSync(`openssl req -new -key "${keyPath}" -out "${csrPath}" -subj "/CN=PEM" 2>/dev/null`);
-    const csr = readFileSync(csrPath, "utf-8");
-    return { csr, privateKey };
-  } finally {
-    try { unlinkSync(keyPath); } catch {}
-    try { unlinkSync(csrPath); } catch {}
+  return { csr: forge.pki.certificationRequestToPem(request), privateKey };
+}
+
+/**
+ * The CSR Apple accepts for a certificate type: an EC P-256 key for an Apple
+ * Pay payment processing certificate (Apple refuses RSA there), RSA 2048 for
+ * everything else (fastlane e8f88a605).
+ */
+export async function generateCSRForCertificateType(
+  certificateType: string | undefined
+): Promise<{ csr: string; privateKey: string; keyType: "ec" | "rsa" }> {
+  if (certificateType === "APPLE_PAY") {
+    return { ...(await generateCSR()), keyType: "ec" };
   }
+  return { ...generateRSACSR(), keyType: "rsa" };
 }

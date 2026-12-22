@@ -152,7 +152,7 @@ describe("validateMetadata", () => {
         attributes: {
           platform: "IOS",
           appStoreState: "PREPARE_FOR_SUBMISSION",
-          copyright: "\u00A9 2018 Old Corp",
+          copyright: `\u00A9 ${new Date().getFullYear() + 1} Future Corp`,
         },
       },
     ]);
@@ -171,7 +171,19 @@ describe("validateMetadata", () => {
     const copyrightError = result.errors.find((e) => e.rule === "copyrightDate");
     expect(copyrightError).toBeDefined();
     expect(copyrightError!.field).toBe("copyright");
-    expect(copyrightError!.message).toContain("2018");
+    expect(copyrightError!.message).toContain(String(new Date().getFullYear() + 1));
+  });
+
+  it("checks the most recently created version, not the first listed (fastlane dd8433859)", async () => {
+    const client = createMockClient();
+    (client.apps.findByBundleId as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "app-1" });
+    (client.appStoreVersions.listForApp as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "old", attributes: { platform: "IOS", createdDate: "2024-01-01T00:00:00Z", copyright: null } },
+      { id: "new", attributes: { platform: "IOS", createdDate: "2026-06-01T00:00:00Z", copyright: null } },
+      { id: "mid", attributes: { platform: "IOS", createdDate: "2025-01-01T00:00:00Z", copyright: null } },
+    ]);
+    await validateMetadata({ client, bundleIdentifier: "com.test.app" });
+    expect(client.appStoreVersions.getLocalizations).toHaveBeenCalledWith("new");
   });
 
   it("does not check copyright when version copyright is null", async () => {

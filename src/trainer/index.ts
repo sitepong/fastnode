@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
-import { join, extname, basename } from "node:path";
+import { existsSync, readFileSync, writeFileSync, readdirSync, realpathSync } from "node:fs";
+import { join, sep } from "node:path";
 import { requireMacOS } from "../xcode/platform.js";
 import * as plist from "plist";
 
@@ -15,6 +15,17 @@ export interface TrainerOptions {
   outputFilename?: string;
   failBuildOnError?: boolean;
   xcpretty?: boolean;
+  /**
+   * Always read the bundle with `xcresulttool get --format json --legacy`
+   * instead of `xcresulttool get test-results tests` (Xcode 16+).
+   */
+  forceLegacyXcresulttool?: boolean;
+  /**
+   * Write each test target as one <testsuite> holding all of its test cases,
+   * instead of one per nested test suite. The nesting stays in each test
+   * case's className. No effect with the legacy parser, whose output is flat.
+   */
+  flattenNestedTestsuites?: boolean;
 }
 
 export interface JUnitResult {
@@ -46,6 +57,10 @@ export interface TestCase {
   className: string;
   time: number;
   failure: string | null;
+  /** Source file of the (first) failure, relative to the cwd when inside it. */
+  fileName?: string;
+  /** Line of the (first) failure. */
+  lineNumber?: number;
 }
 
 // ── xcresulttool JSON shapes ───────────────────────────────────────────────
@@ -131,7 +146,7 @@ export async function parseTestResults(
 
   if (inputPath.endsWith(".xcresult")) {
     requireMacOS("xcresult parsing");
-    testSuites = await parseXCResult(inputPath);
+    testSuites = await parseXCResult(inputPath, options);
   } else if (inputPath.endsWith(".plist")) {
     testSuites = parsePlistResults(inputPath);
   } else {
@@ -141,7 +156,7 @@ export async function parseTestResults(
     );
     if (stat.isDirectory()) {
       requireMacOS("xcresult parsing");
-      testSuites = await parseXCResult(inputPath);
+      testSuites = await parseXCResult(inputPath, options);
     } else {
       // Attempt plist parsing as fallback
       testSuites = parsePlistResults(inputPath);
@@ -242,9 +257,53 @@ function computeRetryStats(testSuites: TestSuite[]): {
 
 // ── xcresult Parsing ───────────────────────────────────────────────────────
 
-async function parseXCResult(xcresultPath: string): Promise<TestSuite[]> {
+/** xcresulttool 23021 (Xcode 16) added `get test-results` and requires `--legacy` for `get --format json`. */
+const XCRESULTTOOL_TEST_RESULTS_VERSION = 23021;
+
+/**
+ * Read `xcrun xcresulttool version`, e.g. "xcresulttool version 23021, format version 3.53 (current)".
+ * Returns null when it cannot be read.
+ */
+export async function getXcresulttoolVersion(): Promise<number | null> {
+  try {
+    const { stdout } = await execFileAsync("xcrun", ["xcresulttool", "version"]);
+    const match = /xcresulttool version (\d+)/.exec(String(stdout));
+    return match ? parseInt(match[1], 10) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function parseXCResult(
+  xcresultPath: string,
+  options: TrainerOptions = {},
+): Promise<TestSuite[]> {
+  const version = await getXcresulttoolVersion();
+  const supportsTestResults =
+    version === null || version >= XCRESULTTOOL_TEST_RESULTS_VERSION;
+
+  if (supportsTestResults && !options.forceLegacyXcresulttool) {
+    try {
+      const json = await xcresulttoolTestResults(xcresultPath);
+      return parseXCResultTestResultsJson(JSON.parse(json) as XCTestResults, {
+        flattenNestedTestsuites: options.flattenNestedTestsuites,
+      });
+    } catch {
+      // Older xcresulttool (or an old bundle format): fall back to the legacy reader
+    }
+  }
+
+  return parseLegacyXCResult(xcresultPath, version);
+}
+
+async function parseLegacyXCResult(
+  xcresultPath: string,
+  version: number | null,
+): Promise<TestSuite[]> {
+  const get = (id?: string) => xcresulttoolGetLegacy(xcresultPath, version, id);
+
   // Step 1: Get the top-level invocation record
-  const rootJson = await xcresulttoolGet(xcresultPath);
+  const rootJson = await get();
   const root = JSON.parse(rootJson) as XCResultActionsInvocation;
 
   const actions = root.actions?._values ?? [];
@@ -255,7 +314,7 @@ async function parseXCResult(xcresultPath: string): Promise<TestSuite[]> {
     if (!testsRefId) continue;
 
     // Step 2: Get the test plan run summaries using the ref id
-    const testsJson = await xcresulttoolGet(xcresultPath, testsRefId);
+    const testsJson = await get(testsRefId);
     const testsRoot = JSON.parse(testsJson) as XCResultTestPlan;
 
     // Step 3: Walk the test tree to extract suites and cases
@@ -297,16 +356,7 @@ function extractTestSuites(
       }
 
       if (testCases.length > 0) {
-        const failureCount = testCases.filter((tc) => tc.failure !== null && tc.failure !== "skipped").length;
-        const totalTime = testCases.reduce((acc, tc) => acc + tc.time, 0);
-
-        suites.push({
-          name: parentName ? parentName + "." + name : name,
-          tests: testCases.length,
-          failures: failureCount,
-          time: totalTime,
-          testCases,
-        });
+        suites.push(makeSuite(parentName ? parentName + "." + name : name, testCases));
       }
     } else {
       // All children are groups -- recurse deeper
@@ -326,6 +376,8 @@ function extractTestCase(
   const status = node.testStatus?._value ?? "";
 
   let failure: string | null = null;
+  let fileName: string | undefined;
+  let lineNumber: number | undefined;
 
   if (status === "Failure") {
     // Extract failure message from summaries
@@ -340,6 +392,11 @@ function extractTestCase(
         const line = fs.lineNumber?._value ?? "";
         if (file) {
           failureMessages.push(msg + " (" + file + ":" + line + ")");
+          if (fileName === undefined) {
+            fileName = relativeToWorkingDirectory(file);
+            const n = parseInt(line, 10);
+            lineNumber = Number.isFinite(n) ? n : undefined;
+          }
         } else {
           failureMessages.push(msg);
         }
@@ -353,32 +410,289 @@ function extractTestCase(
     failure = "skipped";
   }
 
-  return { name, className, time: duration, failure };
+  return withLocation({ name, className, time: duration, failure }, fileName, lineNumber);
 }
 
-async function xcresulttoolGet(
+async function xcresulttoolTestResults(xcresultPath: string): Promise<string> {
+  const { stdout } = await execFileAsync(
+    "xcrun",
+    ["xcresulttool", "get", "test-results", "tests", "--path", xcresultPath],
+    { maxBuffer: 50 * 1024 * 1024 },
+  );
+  return String(stdout);
+}
+
+async function xcresulttoolGetLegacy(
   xcresultPath: string,
+  version: number | null,
   id?: string,
 ): Promise<string> {
-  const args = [
-    "xcresulttool",
-    "get",
-    "--format",
-    "json",
-    "--path",
-    xcresultPath,
-  ];
+  const baseArgs = ["xcresulttool", "get", "--format", "json", "--path", xcresultPath];
+  if (id) baseArgs.push("--id", id);
 
-  if (id) {
-    args.push("--id", id);
+  const run = async (legacy: boolean) => {
+    const args = legacy ? [...baseArgs, "--legacy"] : baseArgs;
+    const { stdout } = await execFileAsync("xcrun", args, {
+      maxBuffer: 50 * 1024 * 1024, // 50MB buffer for large results
+    });
+    return String(stdout);
+  };
+
+  if (version !== null) {
+    return run(version >= XCRESULTTOOL_TEST_RESULTS_VERSION);
   }
-
-  const { stdout } = await execFileAsync("xcrun", args, {
-    maxBuffer: 50 * 1024 * 1024, // 50MB buffer for large results
-  });
-
-  return stdout;
+  // Unknown version: Xcode 16+ needs --legacy, older xcresulttool rejects it
+  try {
+    return await run(true);
+  } catch {
+    return run(false);
+  }
 }
+
+// ── xcresulttool `get test-results tests` (Xcode 16+) ──────────────────────
+
+export interface XCTestNode {
+  name?: string;
+  nodeType?: string;
+  nodeIdentifier?: string;
+  result?: string;
+  duration?: string;
+  durationInSeconds?: number | null;
+  tags?: string[];
+  details?: string;
+  sourceLocation?: { filePath?: string; lineNumber?: number };
+  children?: XCTestNode[];
+}
+
+export interface XCTestResults {
+  testNodes?: XCTestNode[];
+  devices?: Array<Record<string, unknown>>;
+  testPlanConfigurations?: Array<Record<string, unknown>>;
+}
+
+const SUITE_NODE_TYPES = new Set(["Test Suite", "Unit test bundle", "UI test bundle"]);
+const FAILURE_LOCATION_REGEX = /^([^:\n]+):(\d+): /;
+
+/**
+ * Convert the JSON of `xcresulttool get test-results tests` into test suites.
+ * Mirrors fastlane trainer's XCResult::TestPlan / TestSuite / TestCase.
+ *
+ * By default every suite that holds test cases is its own TestSuite named by
+ * its path from the test bundle (e.g. "AppTests.LoginTests"). With
+ * `flattenNestedTestsuites` there is one TestSuite per test bundle.
+ */
+export function parseXCResultTestResultsJson(
+  json: XCTestResults,
+  options: { flattenNestedTestsuites?: boolean } = {},
+): TestSuite[] {
+  const testPlan = json.testNodes?.find((n) => n.nodeType === "Test Plan");
+  const bundles = testPlan
+    ? testPlan.children ?? []
+    : (json.testNodes ?? []).filter((n) => SUITE_NODE_TYPES.has(n.nodeType ?? ""));
+
+  const suites: TestSuite[] = [];
+  for (const bundle of bundles) {
+    if (!SUITE_NODE_TYPES.has(bundle.nodeType ?? "")) continue;
+    const bundleName = bundle.name ?? "Unknown";
+    if (options.flattenNestedTestsuites) {
+      const all: TestCase[] = [];
+      collectSuiteCases(bundle, [], (_path, cases) => all.push(...cases));
+      suites.push(makeSuite(bundleName, all));
+    } else {
+      collectSuiteCases(bundle, [], (path, cases) => {
+        if (cases.length > 0) suites.push(makeSuite(path.join("."), cases));
+      });
+    }
+  }
+  return suites;
+}
+
+function collectSuiteCases(
+  node: XCTestNode,
+  parentPath: string[],
+  emit: (path: string[], cases: TestCase[]) => void,
+): void {
+  const path = [...parentPath, node.name ?? "Unknown"];
+  const cases: TestCase[] = [];
+  const subSuites: XCTestNode[] = [];
+  for (const child of node.children ?? []) {
+    if (child.nodeType === "Test Case") {
+      cases.push(...testCasesFromNode(child, path.join(".")));
+    } else if (SUITE_NODE_TYPES.has(child.nodeType ?? "")) {
+      subSuites.push(child);
+    }
+  }
+  emit(path, cases);
+  for (const sub of subSuites) collectSuiteCases(sub, path, emit);
+}
+
+function childrenOfType(node: XCTestNode | undefined, ...types: string[]): XCTestNode[] {
+  return (node?.children ?? []).filter((c) => types.includes(c.nodeType ?? ""));
+}
+
+/**
+ * With several run destinations, each device's results are in a `Device`
+ * child of the test case. Read them as children of the test case, with one
+ * `Arguments` node per argument across devices.
+ */
+function mergeDevices(node: XCTestNode): XCTestNode {
+  const devices = childrenOfType(node, "Device");
+  if (devices.length === 0) return node;
+
+  const merged = new Map<string, XCTestNode>();
+  const children = (node.children ?? []).filter((c) => !devices.includes(c));
+  for (const device of devices) {
+    const occurrences = new Map<string, number>();
+    for (const child of device.children ?? []) {
+      if (child.nodeType !== "Arguments") {
+        children.push(child);
+        continue;
+      }
+      const n = (occurrences.get(child.name ?? "") ?? 0) + 1;
+      occurrences.set(child.name ?? "", n);
+      const key = JSON.stringify([child.name ?? "", n]);
+      const existing = merged.get(key);
+      if (existing) {
+        existing.children = [...(existing.children ?? []), ...(child.children ?? [])];
+        if (child.result === "Failed") existing.result = "Failed";
+      } else {
+        const copy = { ...child, children: [...(child.children ?? [])] };
+        merged.set(key, copy);
+        children.push(copy);
+      }
+    }
+  }
+  return { ...node, children };
+}
+
+function testCasesFromNode(rawNode: XCTestNode, fallbackClassName: string): TestCase[] {
+  const node = mergeDevices(rawNode);
+  const argumentNodes = childrenOfType(node, "Arguments");
+  const targets: Array<XCTestNode | null> = argumentNodes.length > 0 ? argumentNodes : [null];
+  const className = classNameFromIdentifier(node.nodeIdentifier) ?? fallbackClassName;
+  const baseName = node.name ?? "Unknown";
+
+  const cases: TestCase[] = [];
+  for (const arg of targets) {
+    const attrs = arg ?? node;
+    const name = arg
+      ? /\(.*\)/.test(baseName)
+        ? baseName.replace(/\(.*\)/, "(" + (arg.name ?? "") + ")")
+        : baseName + " (" + (arg.name ?? "") + ")"
+      : baseName;
+
+    const repetitions = childrenOfType(attrs, "Repetition", "Test Case Run");
+    if (repetitions.length > 0) {
+      // One TestCase per attempt; the last attempt decides pass/fail.
+      for (const rep of repetitions) {
+        cases.push(buildCase(name, className, extractDuration(rep), rep.result, rep));
+      }
+    } else {
+      cases.push(buildCase(name, className, extractDuration(node), attrs.result, attrs));
+    }
+  }
+  return cases;
+}
+
+function buildCase(
+  name: string,
+  className: string,
+  time: number,
+  result: string | undefined,
+  messagesNode: XCTestNode,
+): TestCase {
+  if (result === "Failed") {
+    const failureNodes = childrenOfType(messagesNode, "Failure Message");
+    const messages = failureNodes.map((n) => n.name ?? "Test failed");
+    let fileName: string | undefined;
+    let lineNumber: number | undefined;
+    for (const fn of failureNodes) {
+      const loc = fn.sourceLocation;
+      if (loc?.filePath) {
+        fileName = relativeToWorkingDirectory(loc.filePath);
+        lineNumber = loc.lineNumber;
+        break;
+      }
+      const m = FAILURE_LOCATION_REGEX.exec(fn.name ?? "");
+      if (m) {
+        fileName = m[1];
+        lineNumber = parseInt(m[2], 10);
+        break;
+      }
+    }
+    return withLocation(
+      { name, className, time, failure: messages.length > 0 ? messages.join("\n") : "Test failed" },
+      fileName,
+      lineNumber,
+    );
+  }
+  if (result === "Skipped") {
+    return { name, className, time, failure: "skipped" };
+  }
+  return { name, className, time, failure: null };
+}
+
+function classNameFromIdentifier(identifier: string | undefined): string | null {
+  if (!identifier) return null;
+  const parts = identifier.split("/");
+  if (parts.length < 2) return null;
+  return parts.slice(0, -1).join(".");
+}
+
+/**
+ * `durationInSeconds` exists from Xcode 16.3; older bundles only have the
+ * rounded, localized duration string ("1m 5s", "22s", "0,011s").
+ */
+export function extractDuration(node: { durationInSeconds?: number | null; duration?: string }): number {
+  if (typeof node.durationInSeconds === "number") return node.durationInSeconds;
+  return parseDuration(node.duration);
+}
+
+export function parseDuration(duration: string | undefined): number {
+  if (!duration) return 0;
+  const num = (s: string | undefined) => (s ? parseFloat(s.replace(",", ".")) || 0 : 0);
+  if (duration.includes("m")) {
+    const parts = duration.split(/\s+/);
+    const minutes = num(parts.find((p) => p.includes("m"))?.replace("m", ""));
+    const seconds = num(parts.find((p) => p.endsWith("s") && !p.includes("m"))?.replace(/s$/, ""));
+    return minutes * 60 + seconds;
+  }
+  return num(duration.replace(/s$/, ""));
+}
+
+/**
+ * Make a path relative to the working directory if it is inside it.
+ * Symlinks are resolved first (Xcode can record /tmp/… for /private/tmp/…).
+ */
+export function relativeToWorkingDirectory(path: string): string {
+  const real = (p: string) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return p;
+    }
+  };
+  const prefix = real(process.cwd()).replace(/\/+$/, "") + sep;
+  const resolved = real(path);
+  return resolved.startsWith(prefix) ? resolved.slice(prefix.length) : path;
+}
+
+function withLocation(tc: TestCase, fileName?: string, lineNumber?: number): TestCase {
+  if (fileName !== undefined) tc.fileName = fileName;
+  if (lineNumber !== undefined && Number.isFinite(lineNumber)) tc.lineNumber = lineNumber;
+  return tc;
+}
+
+function makeSuite(name: string, testCases: TestCase[]): TestSuite {
+  return {
+    name,
+    tests: testCases.length,
+    failures: testCases.filter((tc) => tc.failure !== null && tc.failure !== "skipped").length,
+    time: testCases.reduce((acc, tc) => acc + tc.time, 0),
+    testCases,
+  };
+}
+
 
 // ── Plist Parsing ──────────────────────────────────────────────────────────
 
@@ -467,6 +781,14 @@ function extractPlistTestCase(
       return file ? msg + " (" + file + ":" + line + ")" : msg;
     });
     failure = messages.length > 0 ? messages.join("\n") : "Test failed";
+    const located = summaries.find((s) => s.FileName);
+    if (located?.FileName) {
+      return withLocation(
+        { name, className, time: duration, failure },
+        relativeToWorkingDirectory(located.FileName),
+        located.LineNumber,
+      );
+    }
   } else if (status === "Skipped") {
     failure = "skipped";
   }
@@ -516,8 +838,11 @@ export function generateJUnitXml(testSuites: TestSuite[]): string {
           '" name="' + escapeXmlAttr(tc.name) +
           '" time="' + tc.time.toFixed(3) + '">',
         );
+        const location =
+          (tc.fileName !== undefined ? ' file="' + escapeXmlAttr(tc.fileName) + '"' : "") +
+          (tc.lineNumber !== undefined ? ' line="' + tc.lineNumber + '"' : "");
         lines.push(
-          '      <failure message="' + escapeXmlAttr(tc.failure) + '">',
+          '      <failure message="' + escapeXmlAttr(tc.failure) + '"' + location + '>',
         );
         lines.push("        " + escapeXmlContent(tc.failure));
         lines.push("      </failure>");

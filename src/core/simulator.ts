@@ -36,13 +36,24 @@ export class SimulatorManager {
     return simulators;
   }
 
+  /**
+   * Boot headlessly and wait until the device has finished booting, with
+   * `simctl bootstatus -b` (fastlane 6dc570bc0 / 9c1ebe02a): it boots a shut
+   * down device without Simulator.app (not bundled from Xcode 27) and returns
+   * once it is usable, so the next simctl call does not race the boot. A failed
+   * boot throws with simctl's own output instead of surfacing later as
+   * "device is not booted".
+   */
   async boot(udid: string): Promise<void> {
     requireMacOS("simulator");
     try {
-      await execFileAsync("xcrun", ["simctl", "boot", udid]);
+      await execFileAsync("xcrun", ["simctl", "bootstatus", udid, "-b"]);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "";
-      if (!msg.includes("current state: Booted")) throw err;
+      const e = err as { stdout?: string; stderr?: string; message?: string };
+      const output = `${e?.stdout ?? ""}${e?.stderr ?? ""}`.trim();
+      const detail = output || (err instanceof Error ? err.message : String(err));
+      if (detail.includes("current state: Booted")) return;
+      throw new Error(`Unable to boot simulator ${udid}: ${detail}`);
     }
   }
 

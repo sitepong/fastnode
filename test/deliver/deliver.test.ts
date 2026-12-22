@@ -60,6 +60,7 @@ function createMockClient(): AppStoreConnectClient {
       getLocalizations: vi.fn().mockResolvedValue([]),
       createLocalization: vi.fn().mockResolvedValue({}),
       updateLocalization: vi.fn().mockResolvedValue({}),
+      get: vi.fn().mockResolvedValue({ id: "ver-1", attributes: { appStoreState: "READY_FOR_REVIEW" } }),
     },
     appScreenshots: {
       listSetsForLocalization: vi.fn().mockResolvedValue([]),
@@ -69,6 +70,13 @@ function createMockClient(): AppStoreConnectClient {
     },
     reviewSubmissions: {
       submitVersion: vi.fn().mockResolvedValue({}),
+      listForApp: vi.fn().mockResolvedValue([]),
+      createReviewSubmission: vi.fn().mockResolvedValue({ id: "rs-new", attributes: {} }),
+      confirmReviewSubmission: vi.fn().mockResolvedValue({ id: "rs-new", attributes: { state: "WAITING_FOR_REVIEW" } }),
+    },
+    reviewSubmissionItems: {
+      listForSubmission: vi.fn().mockResolvedValue([]),
+      create: vi.fn().mockResolvedValue({ id: "item-1" }),
     },
   } as unknown as AppStoreConnectClient;
 }
@@ -263,7 +271,30 @@ describe("Deliver", () => {
       });
 
       expect(result.submitted).toBe(true);
-      expect(client.reviewSubmissions.submitVersion).toHaveBeenCalledWith("ver-1");
+      expect(client.reviewSubmissions.submitVersion).not.toHaveBeenCalled();
+      expect(client.reviewSubmissionItems.create).toHaveBeenCalledWith({
+        reviewSubmissionId: "rs-new",
+        appStoreVersionId: "ver-1",
+      });
+      expect(client.reviewSubmissions.confirmReviewSubmission).toHaveBeenCalledWith("rs-new");
+    });
+
+    it("with customProductPageId uploads only screenshots, to the page (fastlane 0c07bb5dc)", async () => {
+      const client = createMockClient();
+      (client.apps.findByBundleId as ReturnType<typeof vi.fn>).mockResolvedValue({ id: "app-1" });
+      await expect(
+        uploadToAppStore({
+          client,
+          bundleIdentifier: "com.test.app",
+          customProductPageId: "cpp-1",
+          skipScreenshots: true,
+        })
+      ).rejects.toThrow(/skipScreenshots/);
+      await expect(
+        uploadToAppStore({ client, bundleIdentifier: "com.test.app", customProductPageId: "cpp-1", metadataPath: "/m" })
+      ).rejects.toThrow(/needs a screenshotsPath or assetsPath/);
+      expect(client.appStoreVersions.listForApp).not.toHaveBeenCalled();
+      expect(loadMetadata).not.toHaveBeenCalled();
     });
 
     it("picks DEVELOPER_REJECTED version as editable", async () => {
@@ -361,15 +392,102 @@ describe("Deliver", () => {
 
   // ── submitForReview ─────────────────────────────────────────────────────
 
-  describe("submitForReview", () => {
-    it("calls submitVersion with the versionId", async () => {
+  describe("submitForReview (review submissions, fastlane 26564c140)", () => {
+    const listForApp = (c: AppStoreConnectClient) => c.reviewSubmissions.listForApp as ReturnType<typeof vi.fn>;
+    const items = (c: AppStoreConnectClient) => c.reviewSubmissionItems.listForSubmission as ReturnType<typeof vi.fn>;
+    const inProgress = (subs: unknown[], ready: unknown[] = []) =>
+      async (_app: string, p: { states: string[] }) => (p.states.includes("READY_FOR_REVIEW") ? ready : subs);
+
+    it("creates a submission, adds the version as an item and confirms it", async () => {
       const client = createMockClient();
-      await submitForReview({
-        client,
-        appId: "app-1",
-        versionId: "ver-1",
+      await submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 });
+
+      expect(listForApp(client)).toHaveBeenCalledWith("app-1", {
+        states: ["WAITING_FOR_REVIEW", "IN_REVIEW", "UNRESOLVED_ISSUES"],
+        platform: "IOS",
       });
-      expect(client.reviewSubmissions.submitVersion).toHaveBeenCalledWith("ver-1");
+      expect(client.reviewSubmissions.createReviewSubmission).toHaveBeenCalledWith({ appId: "app-1", platform: "IOS" });
+      expect(client.reviewSubmissionItems.create).toHaveBeenCalledWith({ reviewSubmissionId: "rs-new", appStoreVersionId: "ver-1" });
+      expect(client.reviewSubmissions.confirmReviewSubmission).toHaveBeenCalledWith("rs-new");
+      expect(client.reviewSubmissions.submitVersion).not.toHaveBeenCalled();
+    });
+
+    it("reuses an empty READY_FOR_REVIEW submission", async () => {
+      const client = createMockClient();
+      listForApp(client).mockImplementation(inProgress([], [{ id: "rs-ready" }]));
+      await submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 });
+      expect(client.reviewSubmissions.createReviewSubmission).not.toHaveBeenCalled();
+      expect(client.reviewSubmissions.confirmReviewSubmission).toHaveBeenCalledWith("rs-ready");
+    });
+
+    it("refuses a ready submission holding items it didn't add", async () => {
+      const client = createMockClient();
+      listForApp(client).mockImplementation(inProgress([], [{ id: "rs-ready" }]));
+      items(client).mockResolvedValue([{ id: "other", attributes: {} }]);
+      await expect(submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 })).rejects.toThrow(
+        /items not managed by fastnode/
+      );
+      expect(client.reviewSubmissionItems.create).not.toHaveBeenCalled();
+    });
+
+    it("submits alongside an items-only in-progress submission", async () => {
+      const client = createMockClient();
+      listForApp(client).mockImplementation(inProgress([{ id: "page-review" }]));
+      items(client).mockImplementation(async (id: string) =>
+        id === "page-review"
+          ? [
+              {
+                id: "page-item",
+                attributes: { state: "READY_FOR_REVIEW" },
+                relationships: {
+                  appStoreVersion: { data: null },
+                  appCustomProductPageVersion: { links: { related: "x" } },
+                },
+              },
+            ]
+          : []
+      );
+      await submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 });
+      expect(items(client)).toHaveBeenCalledWith("page-review", { include: "appStoreVersion" });
+      expect(client.reviewSubmissions.confirmReviewSubmission).toHaveBeenCalledWith("rs-new");
+    });
+
+    it("refuses when an in-progress submission includes an app store version", async () => {
+      const client = createMockClient();
+      listForApp(client).mockImplementation(inProgress([{ id: "page-review" }, { id: "version-review" }]));
+      items(client).mockImplementation(async (id: string) =>
+        id === "page-review"
+          ? [{ id: "a", attributes: {}, relationships: { appStoreVersion: { data: null } } }]
+          : [{ id: "b", attributes: {}, relationships: { appStoreVersion: { data: { type: "appStoreVersions", id: "v0" } } } }]
+      );
+      await expect(submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 })).rejects.toThrow(
+        "Cannot submit for review - A review submission is already in progress"
+      );
+      expect(client.reviewSubmissions.createReviewSubmission).not.toHaveBeenCalled();
+    });
+
+    it("ignores REMOVED items when deciding a submission is items-only", async () => {
+      const client = createMockClient();
+      listForApp(client).mockImplementation(inProgress([{ id: "page-review" }]));
+      items(client).mockImplementation(async (id: string) =>
+        id === "page-review"
+          ? [
+              { id: "a", attributes: {}, relationships: { appStoreVersion: { data: null } } },
+              { id: "b", attributes: { state: "REMOVED" }, relationships: { appStoreVersion: { data: { type: "appStoreVersions", id: "v0" } } } },
+            ]
+          : []
+      );
+      await submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 });
+      expect(client.reviewSubmissions.confirmReviewSubmission).toHaveBeenCalled();
+    });
+
+    it("waits for the version to become READY_FOR_REVIEW before confirming", async () => {
+      const client = createMockClient();
+      (client.appStoreVersions.get as ReturnType<typeof vi.fn>)
+        .mockResolvedValueOnce({ attributes: { appStoreState: "PREPARE_FOR_SUBMISSION" } })
+        .mockResolvedValueOnce({ attributes: { appStoreState: "READY_FOR_REVIEW" } });
+      await submitForReview({ client, appId: "app-1", versionId: "ver-1", pollIntervalMs: 0 });
+      expect(client.appStoreVersions.get).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -403,6 +521,42 @@ describe("Deliver", () => {
         description: "A great app",
         keywords: "app,great",
       });
+    });
+
+    it("applies default/ values to locales that exist only on App Store Connect (fastlane 8316fa05c)", async () => {
+      const client = createMockClient();
+      (loadMetadata as ReturnType<typeof vi.fn>).mockResolvedValue({
+        localizations: [{ locale: "de-DE", description: "Beschreibung", releaseNotes: "from default" }],
+        defaults: { releaseNotes: "from default", keywords: "kw" },
+        copyright: undefined,
+      });
+      (client.appStoreVersions.getLocalizations as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: "loc-de", attributes: { locale: "de-DE" } },
+        { id: "loc-en", attributes: { locale: "en-US" } },
+      ]);
+
+      await uploadMetadata({ client, appId: "app-1", versionId: "ver-1", metadataPath: "/m" });
+
+      expect(client.appStoreVersions.updateLocalization).toHaveBeenCalledWith("loc-en", {
+        whatsNew: "from default",
+        keywords: "kw",
+      });
+      expect(client.appStoreVersions.updateLocalization).toHaveBeenCalledWith("loc-de", {
+        description: "Beschreibung",
+        whatsNew: "from default",
+      });
+      const locales = (client.appStoreVersions.createLocalization as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0].locale);
+      expect(locales).not.toContain("default");
+    });
+
+    it("leaves ASC-only locales alone without default/", async () => {
+      const client = createMockClient();
+      (loadMetadata as ReturnType<typeof vi.fn>).mockResolvedValue({ localizations: [], copyright: undefined });
+      (client.appStoreVersions.getLocalizations as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: "loc-en", attributes: { locale: "en-US" } },
+      ]);
+      await uploadMetadata({ client, appId: "app-1", versionId: "ver-1", metadataPath: "/m" });
+      expect(client.appStoreVersions.updateLocalization).not.toHaveBeenCalled();
     });
 
     it("creates new localization when none exists", async () => {
@@ -584,6 +738,32 @@ describe("Deliver", () => {
         sourceFileChecksum: expect.any(String),
         uploaded: true,
       });
+    });
+
+    it("skips a screenshot that has a _framed copy, keeping devices without one (fastlane ad12792f9)", async () => {
+      const client = createMockClient();
+      (client.appStoreVersions.getLocalizations as ReturnType<typeof vi.fn>).mockResolvedValue([
+        { id: "loc-1", attributes: { locale: "en-US" } },
+      ]);
+      (readdir as ReturnType<typeof vi.fn>).mockResolvedValue([
+        "iphone_67_01.png",
+        "iphone_67_01_framed.png",
+        "ipad_pro_01.png",
+      ]);
+      (readFile as ReturnType<typeof vi.fn>).mockResolvedValue(Buffer.from("png-data"));
+      (client.appScreenshots.createSet as ReturnType<typeof vi.fn>).mockImplementation(async (p: { screenshotDisplayType: string }) => ({
+        id: `set-${p.screenshotDisplayType}`,
+        attributes: { screenshotDisplayType: p.screenshotDisplayType },
+      }));
+      (client.appScreenshots.reserveScreenshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+        id: "ss",
+        attributes: { uploadOperations: [] },
+      });
+
+      await uploadScreenshots({ client, versionId: "ver-1", screenshotsPath: "/s" });
+
+      const names = (client.appScreenshots.reserveScreenshot as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0].fileName);
+      expect(names).toEqual(["iphone_67_01_framed.png", "ipad_pro_01.png"]);
     });
 
     it("skips locale dir that does not exist", async () => {

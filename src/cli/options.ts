@@ -2,17 +2,28 @@ import { readFile } from "node:fs/promises";
 import { AppStoreConnectClient } from "../client/index.js";
 import type { AppStoreConnectConfig } from "../client/types.js";
 
+/**
+ * fastlane's FastlaneCore::Env.truthy?: set, and not no/false/off/0 in any case
+ * (fastlane a5818f305). An empty value is truthy, as in fastlane.
+ */
+export function envTruthy(name: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env[name];
+  if (value === undefined) return false;
+  return !["no", "false", "off", "0"].includes(value.trim().toLowerCase());
+}
+
 export async function resolveClientFromEnv(): Promise<AppStoreConnectClient> {
-  const keyId = process.env.APP_STORE_CONNECT_API_KEY_KEY_ID;
-  const issuerId = process.env.APP_STORE_CONNECT_API_KEY_ISSUER_ID;
+  const keyId = process.env.APP_STORE_CONNECT_API_KEY_KEY_ID?.trim();
+  // Optional: an individual API key has no issuer (fastlane 9e09d5f59).
+  const issuerId = process.env.APP_STORE_CONNECT_API_KEY_ISSUER_ID?.trim() || undefined;
   const keyPath = process.env.APP_STORE_CONNECT_API_KEY_KEY_FILEPATH;
   const keyContent = process.env.APP_STORE_CONNECT_API_KEY_KEY;
 
-  if (!keyId || !issuerId) {
+  if (!keyId) {
     throw new Error(
       "Missing App Store Connect API credentials. Set these environment variables:\n" +
       "  APP_STORE_CONNECT_API_KEY_KEY_ID\n" +
-      "  APP_STORE_CONNECT_API_KEY_ISSUER_ID\n" +
+      "  APP_STORE_CONNECT_API_KEY_ISSUER_ID (leave unset for an individual key)\n" +
       "  APP_STORE_CONNECT_API_KEY_KEY_FILEPATH (or APP_STORE_CONNECT_API_KEY_KEY)"
     );
   }
@@ -32,7 +43,9 @@ export async function resolveClientFromEnv(): Promise<AppStoreConnectClient> {
     keyId,
     issuerId,
     privateKey,
-    enterprise: process.env.APP_STORE_CONNECT_API_KEY_IN_HOUSE === "true",
+    // Like fastlane's SPACESHIP_CONNECT_API_IN_HOUSE: the usual truthy values
+    // (true/1/yes/on in any case), but an empty value still means false.
+    enterprise: process.env.APP_STORE_CONNECT_API_KEY_IN_HOUSE !== "" && envTruthy("APP_STORE_CONNECT_API_KEY_IN_HOUSE"),
   };
 
   return new AppStoreConnectClient(config);

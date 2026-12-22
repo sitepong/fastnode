@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { writeFile, unlink, mkdtemp, rm } from "node:fs/promises";
+import { unlink, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import type { PilotUploadOptions, UploadResult } from "./types.js";
+import { altoolCredentialArgs, altoolUploadSucceeded, writeOwnerOnlyKey } from "../xcode/key-file.js";
 
 /**
  * Upload a build to TestFlight via Apple's `altool` (macOS only).
@@ -21,10 +22,11 @@ export async function uploadWithAltool(
   const platform = options.platform ?? "ios";
   const timeout = options.timeout ?? 1_800_000; // 30 min
 
-  // Write temp .p8 key file — altool reads from API_PRIVATE_KEYS_DIR
+  // Write temp .p8 key file — altool reads from API_PRIVATE_KEYS_DIR.
+  // mkdtemp creates the directory 0700; the key itself is written 0600.
   const keyDir = await mkdtemp(join(tmpdir(), "fastnode-altool-"));
   const keyPath = join(keyDir, `AuthKey_${options.apiKeyId}.p8`);
-  await writeFile(keyPath, options.apiPrivateKey);
+  await writeOwnerOnlyKey(keyPath, options.apiPrivateKey);
 
   return new Promise<UploadResult>((resolve) => {
     const args = [
@@ -34,10 +36,8 @@ export async function uploadWithAltool(
       options.ipaPath,
       "-t",
       platform,
-      "--apiKey",
-      options.apiKeyId,
-      "--apiIssuer",
-      options.apiIssuerId,
+      // An empty apiIssuerId means an individual key: --api-key-subject user
+      ...altoolCredentialArgs(options.apiKeyId, options.apiIssuerId),
     ];
 
     const child = spawn("xcrun", args, {
@@ -63,7 +63,7 @@ export async function uploadWithAltool(
       clearTimeout(timer);
       await unlink(keyPath).catch(() => {});
       await rm(keyDir, { recursive: true, force: true }).catch(() => {});
-      resolve({ success: code === 0, output, backend: "altool" });
+      resolve({ success: altoolUploadSucceeded(code, output), output, backend: "altool" });
     });
   });
 }

@@ -70,18 +70,29 @@ export async function findDevice(
 
 // ── Boot / Shutdown / Erase ────────────────────────────────────────────────
 
+/**
+ * Boot a simulator headlessly and wait until it has finished booting, with
+ * `xcrun simctl bootstatus <udid> -b` (no Simulator.app, which Xcode 27 no
+ * longer ships). Throws with simctl's output when the boot fails, instead of
+ * letting it surface later as "device is not booted".
+ */
 export async function bootSimulator(udid: string): Promise<void> {
   requireMacOS("Simulator management");
   const devices = await listSimulators();
   const device = devices.find((d) => d.udid === udid);
   if (device?.state === "Booted") return;
-  await execFileAsync("xcrun", ["simctl", "boot", udid]);
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    const refreshed = await listSimulators();
-    const current = refreshed.find((d) => d.udid === udid);
-    if (current?.state === "Booted") return;
-    await new Promise((r) => setTimeout(r, 1000));
+  try {
+    await execFileAsync("xcrun", ["simctl", "bootstatus", udid, "-b"], {
+      maxBuffer: 10 * 1024 * 1024,
+    });
+  } catch (err) {
+    const e = err as { stdout?: unknown; stderr?: unknown; message?: string };
+    const output = [e.stdout, e.stderr]
+      .map((v) => (v == null ? "" : String(v).trim()))
+      .filter(Boolean)
+      .join("\n");
+    const label = device ? `${device.name} (${udid})` : udid;
+    throw new Error(`Unable to boot ${label}: ${output || e.message || String(err)}`);
   }
 }
 

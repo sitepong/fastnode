@@ -159,7 +159,8 @@ describe("ProfilesResource", () => {
             },
           },
         },
-      });
+      // Sent once: a 5xx may follow a profile Apple already made.
+      }, { retry: false });
       expect(result).toEqual(profile);
     });
 

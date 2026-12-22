@@ -44,21 +44,59 @@ registerAction({
   },
 });
 
+/** Branch name CI exposes for a detached-HEAD checkout (fastlane Actions.git_branch). */
+export function ciBranchFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const names = [
+    "GIT_BRANCH", "BRANCH_NAME", "TRAVIS_BRANCH", "BITRISE_GIT_BRANCH", "CI_BUILD_REF_NAME",
+    "CI_COMMIT_REF_NAME", "WERCKER_GIT_BRANCH", "BUILDKITE_BRANCH", "APPCENTER_BRANCH",
+    "CIRCLE_BRANCH", "GITHUB_HEAD_REF", "GITHUB_REF_NAME",
+  ];
+  for (const name of names) {
+    const v = env[name]?.trim();
+    if (v) return v;
+  }
+  return undefined;
+}
+
 registerAction({
   name: "push_to_git_remote",
   aliases: ["git_push"],
   description: "Push changes to the git remote",
   async run(params) {
     const remote = (params.remote ?? "origin") as string;
-    const branch = params.branch as string | undefined;
+    // `branch` is fastnode's older name for local_branch.
+    const localBranchParam = (params.local_branch ?? params.branch) as string | undefined;
     const force = params.force as boolean | undefined;
 
-    const args = ["push", remote];
-    if (branch) args.push(branch);
+    // fastlane 2dfd440ab: find the current branch, or on a detached HEAD (as CI
+    // checks out) the branch CI names. Its local copy does not have the commits
+    // made on HEAD, so a detached HEAD pushes HEAD:<branch>.
+    const { stdout } = await execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const current = stdout.trim();
+    const detached = current === "HEAD" || current === "";
+    const currentBranch = detached ? ciBranchFromEnv() ?? "HEAD" : current;
+
+    const prefix = `${remote}/`;
+    const localBranch = localBranchParam
+      ?? (currentBranch.startsWith(prefix) ? currentBranch.slice(prefix.length) : currentBranch);
+    if (!localBranch) throw new Error("push_to_git_remote: failed to get the current branch.");
+
+    const remoteBranch = (params.remote_branch as string | undefined) ?? localBranch;
+    if (remoteBranch === "HEAD") {
+      throw new Error("push_to_git_remote: HEAD is detached and no branch name was found in the CI environment variables; pass remote_branch");
+    }
+    const source = localBranchParam ?? (detached ? "HEAD" : localBranch);
+
+    const args = ["push", remote, `${source}:${remoteBranch}`];
+    if (params.tags) args.push("--tags");
     if (force) args.push("-f");
+    if (params.force_with_lease) args.push("--force-with-lease");
+    if (params.no_verify) args.push("--no-verify");
+    if (params.set_upstream) args.push("--set-upstream");
+    for (const opt of (params.push_options ?? []) as string[]) args.push("--push-option", opt);
 
     await execFileAsync("git", args);
-    return { pushed: true };
+    return { pushed: true, source, remote_branch: remoteBranch };
   },
 });
 

@@ -23,6 +23,8 @@ export class BuildsResource {
     fields?: { builds?: string[] };
     limit?: number;
     sort?: string;
+    /** Stop after this many builds instead of walking every page (`limit` is the page size). */
+    maxItems?: number;
   }): Promise<Build[]> {
     const listParams: ListParams = {
       filter: params?.filter as Record<string, string | string[]>,
@@ -35,6 +37,9 @@ export class BuildsResource {
       for (const [key, value] of Object.entries(params.fields)) {
         if (value) listParams.fields[key] = value.join(",");
       }
+    }
+    if (params?.maxItems !== undefined) {
+      return this.http.all<Build>("/v1/builds", listParams, { maxItems: params.maxItems });
     }
     return this.http.all<Build>("/v1/builds", listParams);
   }

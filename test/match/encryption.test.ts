@@ -74,3 +74,36 @@ describe("Match Encryption", () => {
     });
   });
 });
+
+describe("decryptFiles permissions (fastlane 8091d0e2c)", () => {
+  it("writes decrypted keys owner-only and leaves other files alone", async () => {
+    const { mkdtempSync, writeFileSync, chmodSync, statSync, readFileSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+    const { encryptFiles, decryptFiles } = await import("../../src/match/encryption.js");
+
+    const dir = mkdtempSync(join(tmpdir(), "fastnode-enc-test-"));
+    try {
+      const files = { "a.p12": "P12", "a.key": "KEY", "a.cer": "CER", "p.mobileprovision": "PROF" };
+      for (const [name, data] of Object.entries(files)) {
+        writeFileSync(join(dir, name), data);
+        chmodSync(join(dir, name), 0o644);
+      }
+      await encryptFiles(dir, "pw");
+      // .key is encrypted too, so a PEM key is never pushed in the clear.
+      expect(readFileSync(join(dir, "a.key"), "utf-8")).not.toBe("KEY");
+
+      await decryptFiles(dir, "pw");
+      const mode = (n: string) => statSync(join(dir, n)).mode & 0o777;
+      expect(mode("a.p12")).toBe(0o600);
+      expect(mode("a.key")).toBe(0o600);
+      expect(mode("a.cer")).toBe(0o644);
+      expect(mode("p.mobileprovision")).toBe(0o644);
+      for (const [name, data] of Object.entries(files)) {
+        expect(readFileSync(join(dir, name), "utf-8")).toBe(data);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

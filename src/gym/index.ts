@@ -6,7 +6,12 @@ import { randomUUID } from "node:crypto";
 
 import { requireMacOS } from "../xcode/platform.js";
 import { detectValues } from "./detect.js";
-import { writeExportOptionsPlist } from "./export-options.js";
+import {
+  writeExportOptionsPlist,
+  deprecatedExportMethodWarning,
+  DEFAULT_EXPORT_METHOD,
+} from "./export-options.js";
+import { splitXcargs } from "./xcargs.js";
 import type { ExportMethod } from "../types/index.js";
 
 // ── Re-exports ─────────────────────────────────────────────────────────────
@@ -18,7 +23,15 @@ export {
   generateExportOptionsPlistXml,
   writeExportOptionsPlist,
 } from "./export-options.js";
+export {
+  XCODE_16_EXPORT_METHODS,
+  DEFAULT_EXPORT_METHOD,
+  legacyExportMethod,
+  exportMethodForProfileType,
+  deprecatedExportMethodWarning,
+} from "./export-options.js";
 export type { ExportOptionsPlistConfig } from "./export-options.js";
+export { splitXcargs } from "./xcargs.js";
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -27,7 +40,8 @@ export interface GymOptions {
   workspace?: string;
   project?: string;
   configuration?: string;
-  exportMethod: ExportMethod;
+  /** Defaults to "app-store-connect". Old names (app-store, ad-hoc, development) still work but warn. */
+  exportMethod?: ExportMethod;
   teamId?: string;
   provisioningProfiles?: Record<string, string>;
   codeSignIdentity?: string;
@@ -36,7 +50,8 @@ export interface GymOptions {
   clean?: boolean;
   archivePath?: string;
   derivedDataPath?: string;
-  xcargs?: string;
+  /** Extra xcodebuild args: a shell-style string (quotes respected) or an already split array. */
+  xcargs?: string | string[];
   buildPath?: string;
   includeBitcode?: boolean;
   includeSymbols?: boolean;
@@ -46,6 +61,8 @@ export interface GymOptions {
   catalystPlatform?: string;
   disableXcpretty?: boolean;
   onOutput?: (chunk: string) => void;
+  /** Receives warnings (e.g. a deprecated export method). Defaults to console.warn. */
+  onWarning?: (message: string) => void;
 }
 
 export interface GymResult {
@@ -56,6 +73,8 @@ export interface GymResult {
   dsymPath: string | null;
   archivePath: string;
   output: string;
+  /** Seconds `xcodebuild archive` took (monotonic clock); null if it never ran. */
+  buildTime: number | null;
 }
 
 // ── Internal helpers ───────────────────────────────────────────────────────
@@ -117,20 +136,36 @@ async function findFileWithExtension(
 }
 
 /**
- * Compress a directory to a .tar.gz file and return its path.
+ * Zip the `*.dSYM` bundles in `dsymDir` into `outputPath` with `zip -r`
+ * (run inside `dsymDir`, as fastlane gym does). Rejects when zip fails.
  */
-async function compressDsyms(
+export async function compressDsyms(
   dsymDir: string,
   outputPath: string,
-): Promise<string> {
+): Promise<string | null> {
+  const entries = await readdir(dsymDir);
+  const dsyms = entries.filter((e) => e.endsWith(".dSYM")).sort();
+  if (dsyms.length === 0) return null;
+
+  await rm(outputPath, { force: true });
   return new Promise((res, rej) => {
-    const proc = spawn("tar", ["-czf", outputPath, "-C", dsymDir, "."], {
+    const proc = spawn("zip", ["-r", "-q", outputPath, ...dsyms], {
+      cwd: dsymDir,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    const out: string[] = [];
+    proc.stdout?.on("data", (d: Buffer) => out.push(d.toString("utf-8")));
+    proc.stderr?.on("data", (d: Buffer) => out.push(d.toString("utf-8")));
     proc.on("error", rej);
     proc.on("close", (code) => {
-      if (code !== 0) rej(new Error("tar failed with exit code " + code));
-      else res(outputPath);
+      if (code !== 0) {
+        rej(
+          new Error(
+            "Could not compress the dSYM(s) to '" + outputPath + "' (zip exit code " + code + ")" +
+              (out.length ? ":\n" + out.join("") : ""),
+          ),
+        );
+      } else res(outputPath);
     });
   });
 }
@@ -153,6 +188,11 @@ async function compressDsyms(
  */
 export async function buildApp(options: GymOptions): Promise<GymResult> {
   requireMacOS("gym");
+
+  const exportMethod: ExportMethod = options.exportMethod ?? DEFAULT_EXPORT_METHOD;
+  const deprecation = deprecatedExportMethodWarning(exportMethod);
+  if (deprecation) (options.onWarning ?? console.warn)(deprecation);
+  const xcargs = splitXcargs(options.xcargs);
 
   // ── 1. Detect values ──────────────────────────────────────────────────
 
@@ -182,6 +222,7 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
   const tmpDir = join(tmpdir(), "fastnode-gym-" + randomUUID());
   await mkdir(tmpDir, { recursive: true });
 
+  let buildTime: number | null = null;
   const fullOutput: string[] = [];
   const onOutput = (chunk: string) => {
     fullOutput.push(chunk);
@@ -196,7 +237,7 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
       if (workspace) cleanArgs.push("-workspace", workspace);
       else if (project) cleanArgs.push("-project", project);
       cleanArgs.push("-scheme", scheme, "-configuration", configuration);
-      if (options.xcargs) cleanArgs.push(...options.xcargs.split(/\s+/));
+      cleanArgs.push(...xcargs);
 
       const cleanResult = await runXcodebuild(cleanArgs, onOutput);
       if (cleanResult.exitCode !== 0) {
@@ -208,6 +249,7 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
           dsymPath: null,
           archivePath,
           output: fullOutput.join(""),
+          buildTime,
         };
       }
     }
@@ -232,11 +274,11 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
     if (options.derivedDataPath) {
       archiveArgs.push("-derivedDataPath", options.derivedDataPath);
     }
-    if (options.xcargs) {
-      archiveArgs.push(...options.xcargs.split(/\s+/));
-    }
+    archiveArgs.push(...xcargs);
 
+    const archiveStart = performance.now();
     const archiveResult = await runXcodebuild(archiveArgs, onOutput);
+    buildTime = (performance.now() - archiveStart) / 1000;
     if (archiveResult.exitCode !== 0) {
       return {
         success: false,
@@ -246,13 +288,14 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
         dsymPath: null,
         archivePath,
         output: fullOutput.join(""),
+        buildTime,
       };
     }
 
     // ── 5. Generate exportOptionsPlist ────────────────────────────────
 
     const exportOptionsPlistPath = await writeExportOptionsPlist(tmpDir, {
-      exportMethod: options.exportMethod,
+      exportMethod,
       teamId: options.teamId,
       provisioningProfiles: options.provisioningProfiles,
       signingCertificate: options.codeSignIdentity,
@@ -273,9 +316,7 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
       exportPath,
     ];
 
-    if (options.xcargs) {
-      exportArgs.push(...options.xcargs.split(/\s+/));
-    }
+    exportArgs.push(...xcargs);
 
     const exportResult = await runXcodebuild(exportArgs, onOutput);
     if (exportResult.exitCode !== 0) {
@@ -287,6 +328,7 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
         dsymPath: null,
         archivePath,
         output: fullOutput.join(""),
+        buildTime,
       };
     }
 
@@ -298,20 +340,16 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
     // Find PKG (macOS installer)
     let pkgPath = await findFileWithExtension(exportPath, ".pkg");
 
-    // Compress dSYMs
+    // Compress dSYMs. Only a missing dSYMs folder means "no dSYMs";
+    // a failed zip fails the build (fastlane gym parity).
     let dsymPath: string | null = null;
     const dsymsDir = join(archivePath, "dSYMs");
-    try {
-      const dsymStat = await stat(dsymsDir);
-      if (dsymStat.isDirectory()) {
-        const dsymEntries = await readdir(dsymsDir);
-        if (dsymEntries.length > 0) {
-          dsymPath = join(outputDir, archiveName + ".app.dSYM.zip");
-          await compressDsyms(dsymsDir, dsymPath);
-        }
-      }
-    } catch {
-      // No dSYMs directory — that's OK
+    const dsymStat = await stat(dsymsDir).catch(() => null);
+    if (dsymStat?.isDirectory()) {
+      dsymPath = await compressDsyms(
+        dsymsDir,
+        join(outputDir, archiveName + ".app.dSYM.zip"),
+      );
     }
 
     return {
@@ -322,6 +360,7 @@ export async function buildApp(options: GymOptions): Promise<GymResult> {
       dsymPath,
       archivePath,
       output: fullOutput.join(""),
+      buildTime,
     };
   } finally {
     // Clean up temp directory

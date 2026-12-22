@@ -46,6 +46,14 @@ vi.mock("node:fs/promises", () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
   readdir: vi.fn().mockResolvedValue([]),
   mkdir: vi.fn().mockResolvedValue(undefined),
+  rm: vi.fn().mockResolvedValue(undefined),
+}));
+
+// ── Mock certificate expiry parsing ──────────────────────────────────────
+
+const mockParseExpiry = vi.fn();
+vi.mock("../../src/cert/expiry.js", () => ({
+  parseCertificateExpiry: (...args: unknown[]) => mockParseExpiry(...args),
 }));
 
 // ── Mock cert ─────────────────────────────────────────────────────────────
@@ -76,9 +84,9 @@ vi.mock("../../src/sigh/index.js", () => ({
   createProfile: (...args: unknown[]) => mockCreateProfile(...args),
 }));
 
-import { syncSigningAssets } from "../../src/match/index.js";
+import { syncSigningAssets, selectCertOrKey } from "../../src/match/index.js";
 import { existsSync } from "node:fs";
-import { readdir } from "node:fs/promises";
+import { readdir, rm } from "node:fs/promises";
 
 // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -93,6 +101,8 @@ describe("Match (syncSigningAssets)", () => {
     vi.clearAllMocks();
     existsSyncReturnMap = {};
     mockStorage.download.mockResolvedValue("/tmp/match-work");
+    mockStorage.saveChanges.mockResolvedValue(undefined);
+    mockParseExpiry.mockReturnValue(null);
   });
 
   it("creates new cert and profile when none exist in storage", async () => {
@@ -420,7 +430,8 @@ describe("Match (syncSigningAssets)", () => {
     expect(encryptFiles).toHaveBeenCalledWith("/tmp/match-work", "secret");
     expect(mockStorage.saveChanges).toHaveBeenCalledWith(
       expect.any(Array),
-      expect.stringMatching(/^\[fastlane-match\] Updated .+ and profile for /)
+      expect.stringMatching(/^\[fastlane-match\] Updated .+ and profile for /),
+      { filesToDelete: [] }
     );
   });
 
@@ -570,5 +581,265 @@ describe("Match (syncSigningAssets)", () => {
     expect(mockCreateProfile).toHaveBeenCalledWith(
       expect.objectContaining({ profileType: "MAC_APP_INHOUSE" })
     );
+  });
+
+  // ── fastlane d6c0e95bd: save the new certificate before the profile ──────
+
+  it("commits the new cert + key to storage before creating the profile", async () => {
+    (readdir as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    const order: string[] = [];
+    mockStorage.saveChanges.mockImplementation(async (files: string[]) => {
+      order.push(`save:${files.join(",")}`);
+    });
+    mockCreateProfile.mockImplementationOnce(async () => {
+      order.push("createProfile");
+      return {
+        profile: { id: "prof-1" },
+        profileContent: Buffer.from("p"),
+        uuid: "U",
+        name: "N",
+        filePath: "/tmp/match-work/profiles/appstore/com.test.app.mobileprovision",
+      };
+    });
+    const { encryptFiles, decryptFiles } = await import("../../src/match/encryption.js");
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+    });
+
+    expect(order).toEqual([
+      "save:/tmp/match-work/certs/distribution/cert.cer,/tmp/match-work/certs/distribution/cert.p12",
+      "createProfile",
+      "save:/tmp/match-work/profiles/appstore/com.test.app.mobileprovision",
+    ]);
+    // Encrypted for each save; decrypted again after the first so the run can go on.
+    expect(encryptFiles).toHaveBeenCalledTimes(2);
+    expect(decryptFiles).toHaveBeenCalledTimes(2);
+    // A new certificate is always made: one on the portal has no key in storage.
+    expect(mockCreateCertificate).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
+  });
+
+  it("fails (and creates no profile) when saving the new certificate fails", async () => {
+    (readdir as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+    mockStorage.saveChanges.mockRejectedValueOnce(new Error("Couldn't commit or push changes back to git: rejected"));
+    const { decryptFiles } = await import("../../src/match/encryption.js");
+
+    await expect(
+      syncSigningAssets({
+        client: createMockClient(),
+        type: "appstore",
+        appIdentifiers: ["com.test.app"],
+        storageMode: "git",
+        gitUrl: "git@example.com:certs.git",
+        password: "secret",
+      })
+    ).rejects.toThrow("rejected");
+
+    expect(mockCreateProfile).not.toHaveBeenCalled();
+    // The working directory is still handed back decrypted, and cleaned up.
+    expect(decryptFiles).toHaveBeenCalledTimes(2);
+    expect(mockStorage.cleanup).toHaveBeenCalled();
+  });
+
+  // ── fastlane c584b8ebb: certificateId selects the stored cert and key ────
+
+  function storageWithCerts(names: string[]) {
+    const certDir = "/tmp/match-work/certs/distribution";
+    existsSyncReturnMap[certDir] = true;
+    for (const n of names) existsSyncReturnMap[`${certDir}/${n}`] = true;
+    (readdir as ReturnType<typeof vi.fn>).mockImplementation(async (dir: string) =>
+      dir === certDir ? names.map((name) => ({ name, isDirectory: () => false })) : []
+    );
+    return certDir;
+  }
+
+  it("uses the stored certificate named by certificateId, with its key", async () => {
+    const certDir = storageWithCerts(["AAA.cer", "AAA.p12", "BBB.cer", "BBB.p12"]);
+
+    const result = await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      readonly: true,
+      certificateId: "AAA",
+    });
+
+    expect(result.certificates[0].certPath).toBe(`${certDir}/AAA.cer`);
+    expect(result.certificates[0].p12Path).toBe(`${certDir}/AAA.p12`);
+  });
+
+  it("uses the last stored certificate without certificateId", async () => {
+    const certDir = storageWithCerts(["AAA.cer", "AAA.p12", "BBB.cer", "BBB.p12"]);
+
+    const result = await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      readonly: true,
+    });
+
+    expect(result.certificates[0].certPath).toBe(`${certDir}/BBB.cer`);
+    expect(result.certificates[0].p12Path).toBe(`${certDir}/BBB.p12`);
+  });
+
+  it("throws when certificateId matches no stored certificate", async () => {
+    storageWithCerts(["AAA.cer", "AAA.p12"]);
+
+    await expect(
+      syncSigningAssets({
+        client: createMockClient(),
+        type: "appstore",
+        appIdentifiers: ["com.test.app"],
+        storageMode: "local",
+        localPath: "/tmp/match",
+        password: "secret",
+        readonly: true,
+        certificateId: "ZZZ",
+      })
+    ).rejects.toThrow("No certificate or key found for certificateId 'ZZZ'");
+  });
+
+  it("selectCertOrKey matches the whole file name, not a substring", () => {
+    expect(selectCertOrKey(["/c/AAA1.cer", "/c/AAA.cer"], "AAA")).toBe("/c/AAA.cer");
+    expect(selectCertOrKey(["/c/A.p12", "/c/B.p12"], "  ")).toBe("/c/B.p12");
+    expect(() => selectCertOrKey(["/c/AAA1.cer"], "AAA")).toThrow();
+  });
+
+  // ── fastlane 20f68fd02 + 0954e637c: opt-in renewal ───────────────────────
+
+  function daysFromNow(days: number): string {
+    return new Date(Date.now() + days * 86_400_000).toISOString();
+  }
+
+  it("keeps an expired certificate unless renewExpiredCerts is set", async () => {
+    storageWithCerts(["OLD.cer", "OLD.p12"]);
+    mockParseExpiry.mockReturnValue({ notAfter: daysFromNow(-1), serialHex: null });
+    existsSyncReturnMap["/tmp/match-work/profiles/appstore"] = false;
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+    });
+
+    expect(mockCreateCertificate).not.toHaveBeenCalled();
+    expect(rm).not.toHaveBeenCalled();
+  });
+
+  it("replaces an expired certificate when renewExpiredCerts is set", async () => {
+    const certDir = storageWithCerts(["OLD.cer", "OLD.p12"]);
+    mockParseExpiry.mockReturnValue({ notAfter: daysFromNow(-1), serialHex: null });
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      renewExpiredCerts: true,
+    });
+
+    expect(rm).toHaveBeenCalledWith(`${certDir}/OLD.cer`, { force: true });
+    expect(rm).toHaveBeenCalledWith(`${certDir}/OLD.p12`, { force: true });
+    expect(mockCreateCertificate).toHaveBeenCalledWith(expect.objectContaining({ force: true }));
+    // The removal and the new certificate are saved together, at once.
+    expect(mockStorage.saveChanges).toHaveBeenNthCalledWith(
+      1,
+      ["/tmp/match-work/certs/distribution/cert.cer", "/tmp/match-work/certs/distribution/cert.p12"],
+      expect.stringContaining("certificate"),
+      { filesToDelete: [`${certDir}/OLD.cer`, `${certDir}/OLD.p12`] }
+    );
+  });
+
+  it("keeps a valid certificate when renewExpiredCerts is set", async () => {
+    storageWithCerts(["OK.cer", "OK.p12"]);
+    mockParseExpiry.mockReturnValue({ notAfter: daysFromNow(100), serialHex: null });
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      renewExpiredCerts: true,
+      renewCertsDaysBeforeExpiry: 30,
+    });
+
+    expect(mockCreateCertificate).not.toHaveBeenCalled();
+  });
+
+  it("renews a certificate expiring within renewCertsDaysBeforeExpiry days", async () => {
+    storageWithCerts(["SOON.cer", "SOON.p12"]);
+    mockParseExpiry.mockReturnValue({ notAfter: daysFromNow(10), serialHex: null });
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      renewExpiredCerts: true,
+      renewCertsDaysBeforeExpiry: 30,
+    });
+
+    expect(mockCreateCertificate).toHaveBeenCalled();
+  });
+
+  it("renews only the certificate named by certificateId", async () => {
+    const certDir = storageWithCerts(["AAA.cer", "AAA.p12", "BBB.cer", "BBB.p12"]);
+    mockParseExpiry.mockReturnValue({ notAfter: daysFromNow(-5), serialHex: null });
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      renewExpiredCerts: true,
+      certificateId: "AAA",
+    });
+
+    expect(mockParseExpiry).toHaveBeenCalledTimes(1);
+    expect(rm).toHaveBeenCalledWith(`${certDir}/AAA.cer`, { force: true });
+    expect(rm).not.toHaveBeenCalledWith(`${certDir}/BBB.cer`, expect.anything());
+    // AAA is replaced by a new certificate, not by BBB.
+    expect(mockCreateCertificate).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not renew in readonly mode", async () => {
+    storageWithCerts(["OLD.cer", "OLD.p12"]);
+    mockParseExpiry.mockReturnValue({ notAfter: daysFromNow(-1), serialHex: null });
+
+    await syncSigningAssets({
+      client: createMockClient(),
+      type: "appstore",
+      appIdentifiers: ["com.test.app"],
+      storageMode: "local",
+      localPath: "/tmp/match",
+      password: "secret",
+      renewExpiredCerts: true,
+      readonly: true,
+    });
+
+    expect(rm).not.toHaveBeenCalled();
+    expect(mockCreateCertificate).not.toHaveBeenCalled();
   });
 });

@@ -6,7 +6,11 @@ export function createGymCommand(): Command {
     .requiredOption("-s, --scheme <scheme>", "Xcode scheme")
     .option("-w, --workspace <path>", "Xcode workspace path")
     .option("-p, --project <path>", "Xcode project path")
-    .option("-m, --export-method <method>", "Export method", "app-store")
+    .option(
+      "-m, --export-method <method>",
+      "Export method: app-store-connect, release-testing, debugging, enterprise, developer-id, mac-application, validation or package (app-store, ad-hoc and development still work, deprecated since Xcode 16)",
+      "app-store-connect",
+    )
     .option("-c, --configuration <config>", "Build configuration")
     .option("-o, --output-directory <path>", "Output directory")
     .option("--clean", "Clean before building")
@@ -34,6 +38,7 @@ export function createGymCommand(): Command {
         if (result.ipaPath) console.log(`  IPA: ${result.ipaPath}`);
         if (result.pkgPath) console.log(`  PKG: ${result.pkgPath}`);
         if (result.dsymPath) console.log(`  dSYM: ${result.dsymPath}`);
+        if (result.buildTime !== null) console.log(`  Archive time: ${result.buildTime.toFixed(1)}s`);
       } else {
         console.error(`\nBuild failed (exit code ${result.exitCode})`);
         process.exit(1);

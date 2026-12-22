@@ -219,6 +219,12 @@ describe("curseWords", () => {
     expect(curseWords("this is crap").passed).toBe(false);
   });
 
+  it("detects nsfw in any case and between punctuation (fastlane 538f129b2)", () => {
+    expect(curseWords("NSFW description").passed).toBe(false);
+    expect(curseWords("Report content to https://example.com/report/nsfw-content").passed).toBe(false);
+    expect(curseWords("nsfwish").passed).toBe(true);
+  });
+
   it("detects dick", () => {
     expect(curseWords("don't be a dick").passed).toBe(false);
   });
@@ -266,21 +272,32 @@ describe("copyrightDate", () => {
     expect(result.passed).toBe(true);
   });
 
-  it("fails with outdated year", () => {
-    const result = copyrightDate("\u00A9 2020 Test Corp");
-    expect(result.passed).toBe(false);
-    expect(result.message).toContain("2020");
-    expect(result.message).toContain("outdated");
+  it("passes with a past year (fastlane e7031b50a)", () => {
+    expect(copyrightDate("\u00A9 2016 Test Corp").passed).toBe(true);
+    expect(copyrightDate("2020 Test Corp").passed).toBe(true);
   });
 
-  it("passes with no year in text", () => {
+  it("fails with a future year", () => {
+    const next = new Date().getFullYear() + 1;
+    const result = copyrightDate(`\u00A9 ${next} Test Corp`);
+    expect(result.passed).toBe(false);
+    expect(result.message).toContain(String(next));
+    expect(result.message).toContain("future");
+  });
+
+  it("fails with no year in text", () => {
     const result = copyrightDate("Test Corp All Rights Reserved");
-    expect(result.passed).toBe(true);
+    expect(result.passed).toBe(false);
+    expect(result.message).toContain("missing");
   });
 
-  it("handles year without copyright symbol", () => {
-    const result = copyrightDate("2020 Test Corp");
-    expect(result.passed).toBe(false);
+  it("does not read a year out of a longer number", () => {
+    expect(copyrightDate("Corp 120161").passed).toBe(false);
+  });
+
+  it("has fastlane's wording", () => {
+    expect(copyrightDate.metadata.friendlyName).toBe("No incorrect or missing copyright date");
+    expect(copyrightDate.metadata.description).toBe("using a copyright year in the future, or missing a copyright year");
   });
 });
 

@@ -22,8 +22,10 @@ vi.mock("node:fs", () => ({
 const writeFileMock = vi.fn().mockResolvedValue(undefined);
 const mkdirMock = vi.fn().mockResolvedValue(undefined);
 const rmMock = vi.fn().mockResolvedValue(undefined);
+const chmodMock = vi.fn().mockResolvedValue(undefined);
 
 vi.mock("node:fs/promises", () => ({
+  chmod: (...args: unknown[]) => chmodMock(...args),
   writeFile: (...args: unknown[]) => writeFileMock(...args),
   mkdir: (...args: unknown[]) => mkdirMock(...args),
   rm: (...args: unknown[]) => rmMock(...args),
@@ -56,8 +58,9 @@ describe("uploadWithTransporter", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    existsSyncMock = vi.fn().mockReturnValue(true);
+    existsSyncMock = vi.fn((p: string) => !String(p).endsWith(".p8"));
     spawnMock = vi.fn();
+    chmodMock.mockResolvedValue(undefined);
     mkdirMock.mockResolvedValue(undefined);
     writeFileMock.mockResolvedValue(undefined);
     rmMock.mockResolvedValue(undefined);
@@ -236,5 +239,43 @@ describe("uploadWithTransporter", () => {
       `${KEYS_DIR}/AuthKey_KEY.p8`,
       expect.objectContaining({ force: true })
     );
+  });
+});
+
+describe("uploadWithTransporter key file (fastlane d947ab97d)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    existsSyncMock = vi.fn((p: string) => !String(p).endsWith(".p8"));
+    spawnMock = vi.fn();
+    mkdirMock.mockResolvedValue(undefined);
+    writeFileMock.mockResolvedValue(undefined);
+    rmMock.mockResolvedValue(undefined);
+    chmodMock.mockResolvedValue(undefined);
+    process.env.ITMSTRANSPORTER_BIN = "/usr/local/bin/iTMSTransporter";
+  });
+
+  async function run() {
+    const javaChild = createFakeChild();
+    const itmsChild = createFakeChild();
+    spawnMock.mockReturnValueOnce(javaChild).mockReturnValueOnce(itmsChild);
+    const promise = uploadWithTransporter({ ipaPath: "/a.ipa", apiKeyId: "KEY", apiIssuerId: "ISS", apiPrivateKey: "fake" });
+    await new Promise((r) => setTimeout(r, 10));
+    javaChild.emit("close", 0);
+    await new Promise((r) => setTimeout(r, 10));
+    itmsChild.emit("close", 0);
+    return promise;
+  }
+
+  it("creates private_keys 0700 and writes the key 0600, chmod'ing it after", async () => {
+    await run();
+    expect(mkdirMock).toHaveBeenCalledWith(KEYS_DIR, { recursive: true, mode: 0o700 });
+    expect(writeFileMock).toHaveBeenCalledWith(`${KEYS_DIR}/AuthKey_KEY.p8`, "fake", { mode: 0o600 });
+    expect(chmodMock).toHaveBeenCalledWith(`${KEYS_DIR}/AuthKey_KEY.p8`, 0o600);
+  });
+
+  it("leaves a key that was already there (it is the user's)", async () => {
+    existsSyncMock = vi.fn().mockReturnValue(true);
+    await run();
+    expect(rmMock).not.toHaveBeenCalled();
   });
 });

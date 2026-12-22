@@ -1,10 +1,11 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { writeFile, mkdir, rm } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import type { PilotUploadOptions, UploadResult } from "./types.js";
 import { resolveTransporter, verifyJava } from "./transporter-install.js";
+import { writeOwnerOnlyKey } from "../xcode/key-file.js";
 
 /**
  * Upload a build to TestFlight via Apple's iTMSTransporter (Java).
@@ -43,11 +44,19 @@ export async function uploadWithTransporter(
   //
   // Uploads are serialized by the ship worker (one build at a time), and the
   // filename is keyed by keyId, so there is no cross-upload collision. We clean
-  // up only the file we wrote, never the shared directory.
+  // up only the file we wrote, never the shared directory — and a key that was
+  // already there belongs to the user, so it is left in place (fastlane d947ab97d).
+  //
+  // The directory is created 0700 and the key is 0600 even when it already
+  // existed: other users on the host must not read it.
   const keyDir = join(homedir(), ".appstoreconnect", "private_keys");
-  await mkdir(keyDir, { recursive: true });
+  await mkdir(keyDir, { recursive: true, mode: 0o700 });
   const keyPath = join(keyDir, `AuthKey_${options.apiKeyId}.p8`);
-  await writeFile(keyPath, options.apiPrivateKey, { mode: 0o600 });
+  const keyExisted = existsSync(keyPath);
+  await writeOwnerOnlyKey(keyPath, options.apiPrivateKey);
+  const removeKey = async () => {
+    if (!keyExisted) await rm(keyPath, { force: true }).catch(() => {});
+  };
 
   return new Promise<UploadResult>((resolve) => {
     const args = [
@@ -100,13 +109,13 @@ export async function uploadWithTransporter(
 
     child.on("close", async (code) => {
       clearTimeout(timer);
-      await rm(keyPath, { force: true }).catch(() => {});
+      await removeKey();
       resolve({ success: code === 0, output, backend: "transporter" });
     });
 
     child.on("error", async (err) => {
       clearTimeout(timer);
-      await rm(keyPath, { force: true }).catch(() => {});
+      await removeKey();
       resolve({
         success: false,
         output: output + `\nProcess error: ${err.message}`,

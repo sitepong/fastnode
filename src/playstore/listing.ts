@@ -395,6 +395,34 @@ export async function replyToPlayReview(auth: PlayAuth, reviewId: string, text: 
   }, "Replying to the review");
 }
 
+// ── Release summaries ────────────────────────────────────────────────────────
+
+/** A release on a track (Android Publisher ReleaseSummary). */
+export interface PlayReleaseSummary {
+  track: string;
+  releaseName: string | null;
+  /** DRAFT, NOT_SENT_FOR_REVIEW, IN_REVIEW, APPROVED_NOT_PUBLISHED, NOT_APPROVED, PUBLISHED, … */
+  releaseLifecycleState: string | null;
+  versionCodes: string[];
+}
+
+/**
+ * The releases on a track, without opening an edit
+ * (GET applications/{packageName}/tracks/{track}/releases; fastlane 0d783350c).
+ */
+export async function listPlayReleases(auth: PlayAuth, track: PlayTrack | string): Promise<PlayReleaseSummary[]> {
+  const s = await session(auth);
+  const res = await call<{
+    releases?: { track?: string; releaseName?: string; releaseLifecycleState?: string; activeArtifacts?: { versionCode?: string | number }[] }[];
+  } | undefined>(s, `${s.appBase}/tracks/${encodeURIComponent(track)}/releases`, {}, `Listing releases on ${track}`);
+  return (res?.releases ?? []).map((r) => ({
+    track: r.track ?? track,
+    releaseName: r.releaseName ?? null,
+    releaseLifecycleState: r.releaseLifecycleState ?? null,
+    versionCodes: (r.activeArtifacts ?? []).map((a) => String(a.versionCode ?? "")).filter(Boolean),
+  }));
+}
+
 // ── Testers ──────────────────────────────────────────────────────────────────
 
 export interface PlayTrackTesters {

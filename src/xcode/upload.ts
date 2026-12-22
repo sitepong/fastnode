@@ -1,13 +1,15 @@
 import { spawn } from "node:child_process";
-import { writeFile, unlink, mkdtemp } from "node:fs/promises";
+import { unlink, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { requireMacOS } from "./platform.js";
+import { altoolCredentialArgs, altoolUploadSucceeded, writeOwnerOnlyKey } from "./key-file.js";
 
 export async function uploadWithAltool(options: {
   filePath: string;
   apiKeyId: string;
-  apiIssuerId: string;
+  /** Omit (or pass empty) for an individual API key. */
+  apiIssuerId?: string;
   apiPrivateKey?: string;
   apiKeyPath?: string;
   platform?: string;
@@ -18,9 +20,10 @@ export async function uploadWithAltool(options: {
   // Write temp .p8 if private key content provided
   let keyDir: string | undefined;
   if (options.apiPrivateKey && !options.apiKeyPath) {
+    // mkdtemp creates the directory 0700; the key itself is written 0600.
     keyDir = await mkdtemp(join(tmpdir(), "fastnode-altool-"));
     const keyPath = join(keyDir, `AuthKey_${options.apiKeyId}.p8`);
-    await writeFile(keyPath, options.apiPrivateKey);
+    await writeOwnerOnlyKey(keyPath, options.apiPrivateKey);
   }
 
   const args = [
@@ -28,8 +31,7 @@ export async function uploadWithAltool(options: {
     "--upload-app",
     "-f", options.filePath,
     "-t", options.platform ?? "ios",
-    "--apiKey", options.apiKeyId,
-    "--apiIssuer", options.apiIssuerId,
+    ...altoolCredentialArgs(options.apiKeyId, options.apiIssuerId),
   ];
 
   const env = { ...process.env };
@@ -61,8 +63,9 @@ export async function uploadWithAltool(options: {
       if (keyDir) {
         const keyPath = join(keyDir, `AuthKey_${options.apiKeyId}.p8`);
         await unlink(keyPath).catch(() => {});
+        await rm(keyDir, { recursive: true, force: true }).catch(() => {});
       }
-      resolve({ success: code === 0, output });
+      resolve({ success: altoolUploadSucceeded(code, output), output });
     });
   });
 }

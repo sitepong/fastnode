@@ -2,11 +2,12 @@ import { spawn } from "node:child_process";
 import { join } from "node:path";
 import { mkdirSync, existsSync } from "node:fs";
 import { requireMacOS } from "../xcode/platform.js";
-import { buildTestCommand } from "./command.js";
+import { buildTestCommand, type CollectTestDiagnostics } from "./command.js";
 import { parseFailedTests } from "./retry.js";
 
 export type { FailedTest } from "./retry.js";
-export { buildTestCommand } from "./command.js";
+export { buildTestCommand, simulatorDestination } from "./command.js";
+export type { CollectTestDiagnostics } from "./command.js";
 export { parseFailedTests } from "./retry.js";
 
 export interface ScanOptions {
@@ -24,7 +25,10 @@ export interface ScanOptions {
   derivedDataPath?: string;
   resultBundlePath?: string;
   maxRetries?: number;
-  xcargs?: string;
+  /** Extra xcodebuild args: a shell-style string (quotes respected) or an already split array. */
+  xcargs?: string | string[];
+  /** `-collect-test-diagnostics on-failure|never`. */
+  collectTestDiagnostics?: CollectTestDiagnostics;
   onOutput?: (chunk: string) => void;
 }
 
@@ -37,6 +41,8 @@ export interface TestResult {
   duration: number;
   reportPaths: string[];
   output: string;
+  /** Exit code of the last xcodebuild run. */
+  exitCode: number;
 }
 
 export async function runTests(options: ScanOptions): Promise<TestResult> {
@@ -49,6 +55,7 @@ export async function runTests(options: ScanOptions): Promise<TestResult> {
   const maxRetries = options.maxRetries ?? 0;
   let retryCount = 0;
   let lastOutput = "";
+  let lastExitCode = 1;
   let currentOnlyTesting = options.onlyTesting;
 
   const startTime = Date.now();
@@ -62,6 +69,7 @@ export async function runTests(options: ScanOptions): Promise<TestResult> {
 
     const result = await runXcodebuild(args, options.onOutput);
     lastOutput = result.output;
+    lastExitCode = result.exitCode;
 
     if (result.exitCode === 0) {
       // Tests passed
@@ -83,7 +91,9 @@ export async function runTests(options: ScanOptions): Promise<TestResult> {
   const duration = (Date.now() - startTime) / 1000;
 
   return {
-    success: counts.failures === 0,
+    // A build failure or crash can leave no "Executed" line (or a passing
+    // one): success also needs xcodebuild itself to have succeeded.
+    success: lastExitCode === 0 && counts.failures === 0,
     totalTests: counts.total,
     failures: counts.failures,
     skipped: counts.skipped,
@@ -91,6 +101,7 @@ export async function runTests(options: ScanOptions): Promise<TestResult> {
     duration,
     reportPaths: existsSync(resultBundlePath) ? [resultBundlePath] : [],
     output: lastOutput,
+    exitCode: lastExitCode,
   };
 }
 
@@ -112,18 +123,26 @@ function runXcodebuild(
       output += chunk;
       onOutput?.(chunk);
     });
+    child.on("error", (err) => resolve({ exitCode: 1, output: output + String(err) }));
     child.on("close", (code) => resolve({ exitCode: code ?? 1, output }));
   });
 }
 
-function parseTestCounts(output: string): { total: number; failures: number; skipped: number } {
-  // Match: "Executed N tests, with M failures (X unexpected) in Y (Z) seconds"
-  const match = output.match(/Executed (\d+) tests?, with (\d+) failures?/);
-  if (match) {
+/**
+ * Read the test counts from xcodebuild output. Each suite prints its own
+ * "Executed N tests, with M failures" line and the overall summary comes
+ * last, so the last line is the total.
+ */
+export function parseTestCounts(output: string): { total: number; failures: number; skipped: number } {
+  // Match: "Executed N tests, with [K tests skipped and] M failures (X unexpected) in Y (Z) seconds"
+  const re = /Executed (\d+) tests?, with (?:(\d+) tests? skipped and )?(\d+) failures?/g;
+  let last: RegExpExecArray | null = null;
+  for (let m = re.exec(output); m; m = re.exec(output)) last = m;
+  if (last) {
     return {
-      total: parseInt(match[1], 10),
-      failures: parseInt(match[2], 10),
-      skipped: 0,
+      total: parseInt(last[1], 10),
+      failures: parseInt(last[3], 10),
+      skipped: last[2] ? parseInt(last[2], 10) : 0,
     };
   }
   return { total: 0, failures: 0, skipped: 0 };

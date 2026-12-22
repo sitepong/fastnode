@@ -2,6 +2,7 @@ import type { AppStoreConnectClient } from "../client/index.js";
 import type { BundleId, App, BundleIdPlatform, CapabilityType } from "../types/index.js";
 import type { CapabilitySettingInput } from "../types/capability.js";
 import type { PortalClient } from "../client/portal.js";
+import { ASC_API_CAPABILITY_TYPES } from "../types/enums.js";
 
 export interface ProduceOptions {
   client: AppStoreConnectClient;
@@ -66,13 +67,14 @@ export const SERVICE_NAME_TO_CAPABILITY: Record<string, CapabilityType> = {
   user_management: "USER_MANAGEMENT",
   wallet: "WALLET",
   wireless_accessory: "WIRELESS_ACCESSORY_CONFIGURATION",
-  driver_kit: "DRIVERKIT",
-  driver_kit_endpoint_security: "DRIVERKIT_ENDPOINT_SECURITY",
-  driver_kit_family_hid_device: "DRIVERKIT_HID_DEVICE",
-  driver_kit_family_networking: "DRIVERKIT_NETWORKING",
-  driver_kit_family_serial: "DRIVERKIT_SERIAL",
-  driver_kit_hid_event_service: "DRIVERKIT_HID_EVENT_SERVICE",
-  driver_kit_transport_hid: "DRIVERKIT_HID",
+  // DriverKit IDs as the Developer Portal renamed them (fastlane c2d441687).
+  driver_kit: "DRIVERKIT_PUBLIC",
+  driver_kit_endpoint_security: "DRIVERKIT_ENDPOINT_SECURITY_PUB",
+  driver_kit_family_hid_device: "DRIVERKIT_FAMILY_HIDDEVICE_PUB",
+  driver_kit_family_networking: "DRIVERKIT_FAMILY_NETWORKING_PUB",
+  driver_kit_family_serial: "DRIVERKIT_FAMILY_SERIAL_PUB",
+  driver_kit_hid_event_service: "DRIVERKIT_FAMILY_HIDEVENTSERVICE_PUB",
+  driver_kit_transport_hid: "DRIVERKIT_TRANSPORT_HID_PUB",
   multitasking_camera_access: "IPAD_CAMERA_MULTITASKING",
   sf_universal_link_api: "SFUNIVERSALLINK_API",
   vp9_decoder: "VP9_DECODER",
@@ -149,6 +151,31 @@ export function buildCapabilitySettings(
   }
 }
 
+/**
+ * Throw, before anything is changed, when a capability is not one the App
+ * Store Connect API accepts. Apple refuses the others for an API key, which
+ * used to fail half-way: after the bundle ID was registered and earlier
+ * capabilities were enabled. fastlane b1bcabf79.
+ */
+export function assertApiCapabilities(capabilities: Array<{ name: string; type?: CapabilityType }>): void {
+  const unknown = capabilities.filter((c) => !c.type).map((c) => c.name);
+  const unsupported = capabilities
+    .filter((c) => c.type && !ASC_API_CAPABILITY_TYPES.includes(c.type))
+    .map((c) => c.name);
+  const problems: string[] = [];
+  if (unknown.length > 0) {
+    problems.push(`Unknown service(s): '${unknown.join("', '")}'.`);
+  }
+  if (unsupported.length > 0) {
+    problems.push(
+      `Cannot modify '${unsupported.join("', '")}' via the App Store Connect API key — these capabilities are not in the App Store Connect API (spec 4.6.1) and require a username/password login session.`
+    );
+  }
+  if (problems.length > 0) {
+    throw new Error(`${problems.join(" ")} Nothing was changed.`);
+  }
+}
+
 export async function registerBundleId(options: {
   client: AppStoreConnectClient;
   identifier: string;
@@ -210,11 +237,18 @@ export async function enableServices(options: {
     ? options.services.map((s) => [s, true])
     : Object.entries(options.services);
 
-  for (const [service, value] of entries) {
-    if (value === false) continue;
-    const capType = SERVICE_NAME_TO_CAPABILITY[service];
-    if (!capType) continue;
-    const settings = buildCapabilitySettings(service, value);
+  const toEnable = entries.filter(([, value]) => value !== false);
+  // Validate every request (names, API support, setting values) first, so a
+  // bad one fails before any capability is changed.
+  assertApiCapabilities(
+    toEnable.map(([service]) => ({ name: service, type: SERVICE_NAME_TO_CAPABILITY[service] }))
+  );
+  const planned = toEnable.map(([service, value]) => ({
+    capType: SERVICE_NAME_TO_CAPABILITY[service],
+    settings: buildCapabilitySettings(service, value),
+  }));
+
+  for (const { capType, settings } of planned) {
     await addCapability({
       client: options.client,
       bundleIdId: options.bundleIdId,
@@ -261,6 +295,11 @@ export async function associateAppGroups(options: {
 }
 
 export async function createApp(options: ProduceOptions): Promise<App> {
+  // Refuse capabilities the API can't set before registering anything.
+  if (options.enableServices?.length) {
+    assertApiCapabilities(options.enableServices.map((type) => ({ name: type, type })));
+  }
+
   // Check if app already exists
   const existing = await options.client.apps.findByBundleId(options.bundleIdentifier);
   if (existing) return existing;

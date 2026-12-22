@@ -25,6 +25,7 @@ import {
   setBuildNumber,
   setVersionNumber,
   readBuildSettings,
+  replaceBuildSetting,
 } from "../../src/xcode/project.js";
 
 const mockReadFile = vi.mocked(readFile);
@@ -337,5 +338,61 @@ describe("readBuildSettings", () => {
 
     const settings = await readBuildSettings({ scheme: "S" });
     expect(settings.BUILD_DIR).toBe("/path/to/build");
+  });
+});
+
+describe("replaceBuildSetting (fastlane a43b8b8bf)", () => {
+  const pbx = [
+    '\t\t\t\tCODE_SIGN_IDENTITY = "Apple Development";',
+    '\t\t\t\t"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";',
+    '\t\t\t\t"CODE_SIGN_IDENTITY[sdk=macosx*][arch=*]" = "-";',
+    '\t\t\t\tDEVELOPMENT_TEAM = OLDTEAM;',
+    '\t\t\t\t"DEVELOPMENT_TEAM[sdk=iphoneos*]" = OLDTEAM2;',
+    '\t\t\t\tPROVISIONING_PROFILE = "old";',
+    '\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = "Keep";',
+    '\t\t\t\t"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "KeepToo";',
+    '\t\t\t\tOTHER_DEVELOPMENT_TEAM = UNTOUCHED;',
+  ].join("\n");
+
+  it("rewrites the plain key and every [sdk=...] variant", () => {
+    const out = replaceBuildSetting(pbx, "CODE_SIGN_IDENTITY", "Apple Distribution");
+    expect(out).toContain('CODE_SIGN_IDENTITY = "Apple Distribution";');
+    expect(out).toContain('"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";');
+    expect(out).toContain('"CODE_SIGN_IDENTITY[sdk=macosx*][arch=*]" = "Apple Distribution";');
+    expect(out).not.toContain("iPhone Developer");
+  });
+
+  it("rewrites conditional DEVELOPMENT_TEAM but not keys that only end with it", () => {
+    const out = replaceBuildSetting(pbx, "DEVELOPMENT_TEAM", "NEWTEAM");
+    expect(out).toContain("DEVELOPMENT_TEAM = NEWTEAM;");
+    expect(out).toContain('"DEVELOPMENT_TEAM[sdk=iphoneos*]" = NEWTEAM;');
+    expect(out).toContain("OTHER_DEVELOPMENT_TEAM = UNTOUCHED;");
+  });
+
+  it("does not treat PROVISIONING_PROFILE as a prefix of _SPECIFIER", () => {
+    const out = replaceBuildSetting(pbx, "PROVISIONING_PROFILE", "new-uuid");
+    expect(out).toContain('PROVISIONING_PROFILE = "new-uuid";');
+    expect(out).toContain('PROVISIONING_PROFILE_SPECIFIER = "Keep";');
+    expect(out).toContain('"PROVISIONING_PROFILE_SPECIFIER[sdk=iphoneos*]" = "KeepToo";');
+  });
+
+  it("keeps $ in values literally (no back-reference expansion)", () => {
+    const out = replaceBuildSetting(pbx, "DEVELOPMENT_TEAM", "$(inherited) $1 $&");
+    expect(out).toContain('DEVELOPMENT_TEAM = "$(inherited) $1 $&";');
+    expect(out).toContain('"DEVELOPMENT_TEAM[sdk=iphoneos*]" = "$(inherited) $1 $&";');
+  });
+
+  it("updateSigningSettings writes the conditional team and identity too", async () => {
+    vi.mocked(readFile).mockResolvedValue(pbx as any);
+    vi.mocked(writeFile).mockResolvedValue(undefined);
+    await updateSigningSettings({
+      projectPath: "/p/App.xcodeproj",
+      teamId: "TEAM9",
+      bundleIdentifier: "com.example",
+      codeSignIdentity: "Apple Distribution",
+    });
+    const written = vi.mocked(writeFile).mock.calls.at(-1)![1] as string;
+    expect(written).toContain('"DEVELOPMENT_TEAM[sdk=iphoneos*]" = TEAM9;');
+    expect(written).toContain('"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "Apple Distribution";');
   });
 });

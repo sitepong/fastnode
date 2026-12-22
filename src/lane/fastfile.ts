@@ -100,7 +100,7 @@ export const beta = lane("ios", async (ctx) => {
   // Build the app
   await action.build_app({
     scheme: "MyApp",
-    export_method: "app-store",
+    export_method: "app-store-connect",
   });
 
   // Upload to TestFlight

@@ -140,6 +140,7 @@ export const curseWords: Rule = defineRule(
       /\bc+r+a+p+/i,
       /\bd+i+c+k+/i,
       /\bp+i+s+s+/i,
+      /\bnsfw\b/i,
     ];
     for (const pattern of cursePatterns) {
       if (pattern.test(text)) {
@@ -175,21 +176,21 @@ export const copyrightDate: Rule = defineRule(
   {
     key: "copyright_date",
     envName: "RULE_COPYRIGHT_DATE",
-    friendlyName: "No out-of-date copyright",
-    description: "using a copyright date that is not this year",
+    friendlyName: "No incorrect or missing copyright date",
+    description: "using a copyright year in the future, or missing a copyright year",
     supportedFields: ["copyright"],
   },
   (text: string): RuleResult => {
+    // Any past year is fine: the copyright is preceded by the year the rights
+    // were obtained. Only a missing or future year fails (fastlane e7031b50a).
+    const match = text.match(/\b(?:19|20)\d{2}\b/);
+    if (!match) {
+      return { passed: false, message: "Copyright date: missing copyright year" };
+    }
+    const year = parseInt(match[0], 10);
     const currentYear = new Date().getFullYear();
-    const yearMatch = text.match(/©?\s*(\d{4})/);
-    if (yearMatch) {
-      const year = parseInt(yearMatch[1], 10);
-      if (year < currentYear - 1) {
-        return {
-          passed: false,
-          message: `Copyright date: year ${year} may be outdated (current: ${currentYear})`,
-        };
-      }
+    if (year > currentYear) {
+      return { passed: false, message: `Copyright date: copyright year is in the future: ${year}` };
     }
     return { passed: true, message: "" };
   }

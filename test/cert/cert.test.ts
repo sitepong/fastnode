@@ -14,15 +14,27 @@ vi.mock("node:fs/promises", () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn().mockResolvedValue(undefined),
   unlink: vi.fn().mockResolvedValue(undefined),
+  chmod: vi.fn().mockResolvedValue(undefined),
+  rm: vi.fn().mockResolvedValue(undefined),
+  mkdtemp: vi.fn(async (prefix: string) => `${prefix}ABC123`),
 }));
 
 // Mock CSR generation
+const MOCK_CSR = vi.hoisted(() => ({
+  csr: "-----BEGIN CERTIFICATE REQUEST-----\nMOCK\n-----END CERTIFICATE REQUEST-----",
+  privateKey: "-----BEGIN PRIVATE KEY-----\nMOCK_KEY\n-----END PRIVATE KEY-----",
+}));
 vi.mock("../../src/cert/csr.js", () => ({
-  generateCSR: vi.fn().mockResolvedValue({
-    csr: "-----BEGIN CERTIFICATE REQUEST-----\nMOCK\n-----END CERTIFICATE REQUEST-----",
-    privateKey:
-      "-----BEGIN PRIVATE KEY-----\nMOCK_KEY\n-----END PRIVATE KEY-----",
-  }),
+  generateCSR: vi.fn().mockResolvedValue(MOCK_CSR),
+  generateCSRForCertificateType: vi.fn(async (type: string) => ({
+    ...MOCK_CSR,
+    keyType: type === "APPLE_PAY" ? "ec" : "rsa",
+  })),
+}));
+
+// Mock PKCS#12 bundling (the mock certificate content is not a real cert)
+vi.mock("../../src/cert/p12.js", () => ({
+  bundleP12: vi.fn(() => Buffer.from("P12_BYTES")),
 }));
 
 import {
@@ -166,11 +178,26 @@ describe("cert module", () => {
     });
 
     it("uses explicit type when provided", async () => {
-      await findValidCertificates({ client, type: "DEVELOPER_ID_APPLICATION" });
+      await findValidCertificates({ client, type: "MAC_INSTALLER_DISTRIBUTION" });
       expect(client.certificates.list).toHaveBeenCalledWith({
-        filter: { certificateType: ["DEVELOPER_ID_APPLICATION"] },
+        filter: { certificateType: ["MAC_INSTALLER_DISTRIBUTION"] },
         limit: 200,
       });
+    });
+
+    it("asks for both Developer ID Application types and dedupes by id (G2)", async () => {
+      const g1 = makeCert("g1", futureDate(), "DEVELOPER_ID_APPLICATION");
+      const g2 = makeCert("g2", futureDate(), "DEVELOPER_ID_APPLICATION_G2");
+      // The G2 query also returns DEVELOPER_ID_APPLICATION certificates.
+      (client.certificates.list as ReturnType<typeof vi.fn>).mockResolvedValue([g2, g1, g1]);
+
+      const result = await findValidCertificates({ client, type: "DEVELOPER_ID_APPLICATION" });
+
+      expect(client.certificates.list).toHaveBeenCalledWith({
+        filter: { certificateType: ["DEVELOPER_ID_APPLICATION_G2", "DEVELOPER_ID_APPLICATION"] },
+        limit: 200,
+      });
+      expect(result.map((c) => c.id)).toEqual(["g2", "g1"]);
     });
   });
 
@@ -231,8 +258,9 @@ describe("cert module", () => {
       expect(result.certificate.id).toBe("new-1");
     });
 
-    it("writes cert and p12 files when outputDir provided on new cert", async () => {
-      const { writeFile, mkdir } = await import("node:fs/promises");
+    it("writes the cert, a .key PEM and a real .p12 when outputDir provided on new cert", async () => {
+      const { writeFile, mkdir, chmod } = await import("node:fs/promises");
+      const { bundleP12 } = await import("../../src/cert/p12.js");
       (client.certificates.list as ReturnType<typeof vi.fn>).mockResolvedValue(
         []
       );
@@ -240,12 +268,90 @@ describe("cert module", () => {
       const result = await createCertificate({
         client,
         outputDir: "/tmp/certs",
+        p12Password: "pw",
       });
       expect(mkdir).toHaveBeenCalledWith("/tmp/certs", { recursive: true });
       expect(result.certPath).toBe("/tmp/certs/new-1.cer");
+      expect(result.keyPath).toBe("/tmp/certs/new-1.key");
       expect(result.p12Path).toBe("/tmp/certs/new-1.p12");
-      // writeFile called for both cer and p12
-      expect(writeFile).toHaveBeenCalledTimes(2);
+      expect(writeFile).toHaveBeenCalledTimes(3);
+
+      // The unencrypted PEM key is no longer saved under a .p12 name.
+      const writes = (writeFile as ReturnType<typeof vi.fn>).mock.calls;
+      const keyWrite = writes.find((c: any[]) => c[0] === "/tmp/certs/new-1.key");
+      expect(keyWrite![1]).toBe(MOCK_CSR.privateKey);
+      const p12Write = writes.find((c: any[]) => c[0] === "/tmp/certs/new-1.p12");
+      expect(String(p12Write![1])).toBe("P12_BYTES");
+      expect(bundleP12).toHaveBeenCalledWith(
+        expect.objectContaining({ privateKeyPem: MOCK_CSR.privateKey, password: "pw" })
+      );
+
+      // Both are owner-only.
+      for (const path of ["/tmp/certs/new-1.key", "/tmp/certs/new-1.p12"]) {
+        expect(writes.find((c: any[]) => c[0] === path)![2]).toEqual({ mode: 0o600 });
+        expect(chmod).toHaveBeenCalledWith(path, 0o600);
+      }
+    });
+
+    it("creates Developer ID Application certificates as G2", async () => {
+      (client.certificates.list as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+      await createCertificate({ client, type: "DEVELOPER_ID_APPLICATION" });
+      expect(client.certificates.create).toHaveBeenCalledWith(
+        expect.objectContaining({ certificateType: "DEVELOPER_ID_APPLICATION_G2" })
+      );
+    });
+
+    it("links a PASS_TYPE_ID certificate to its pass type ID", async () => {
+      const passTypeIds = {
+        find: vi.fn().mockResolvedValue({ id: "PT1", attributes: { identifier: "pass.com.example" } }),
+        getCertificates: vi.fn().mockResolvedValue([]),
+      };
+      (client as any).passTypeIds = passTypeIds;
+
+      await createCertificate({ client, type: "PASS_TYPE_ID", identifier: "pass.com.example" });
+
+      expect(passTypeIds.find).toHaveBeenCalledWith("pass.com.example");
+      expect(passTypeIds.getCertificates).toHaveBeenCalledWith("PT1", {
+        filter: { certificateType: ["PASS_TYPE_ID"] },
+      });
+      expect(client.certificates.list).not.toHaveBeenCalled();
+      expect(client.certificates.create).toHaveBeenCalledWith(
+        expect.objectContaining({ certificateType: "PASS_TYPE_ID", passTypeId: "PT1" })
+      );
+    });
+
+    it("links an APPLE_PAY certificate to its merchant ID and uses an EC key (no .p12)", async () => {
+      const { generateCSRForCertificateType } = await import("../../src/cert/csr.js");
+      const merchantIds = {
+        find: vi.fn().mockResolvedValue({ id: "M1", attributes: { identifier: "merchant.com.example" } }),
+        getCertificates: vi.fn().mockResolvedValue([]),
+      };
+      (client as any).merchantIds = merchantIds;
+
+      const result = await createCertificate({
+        client,
+        type: "APPLE_PAY",
+        identifier: "merchant.com.example",
+        outputDir: "/tmp/certs",
+      });
+
+      expect(generateCSRForCertificateType).toHaveBeenCalledWith("APPLE_PAY");
+      expect(client.certificates.create).toHaveBeenCalledWith(
+        expect.objectContaining({ certificateType: "APPLE_PAY", merchantId: "M1" })
+      );
+      expect(result.keyPath).toBe("/tmp/certs/new-1.key");
+      expect(result.p12Path).toBeUndefined();
+    });
+
+    it("refuses an identifier-bound type without an identifier, or with an unknown one", async () => {
+      await expect(createCertificate({ client, type: "APPLE_PAY" })).rejects.toThrow(
+        "needs the merchant ID in `identifier`"
+      );
+      (client as any).passTypeIds = { find: vi.fn().mockResolvedValue(null), getCertificates: vi.fn() };
+      await expect(
+        createCertificate({ client, type: "PASS_TYPE_ID", identifier: "pass.missing" })
+      ).rejects.toThrow("Couldn't find the pass type ID 'pass.missing'");
+      expect(client.certificates.create).not.toHaveBeenCalled();
     });
 
     it("imports to keychain on darwin with keychainPath", async () => {
@@ -263,9 +369,18 @@ describe("cert module", () => {
         keychainPath: "/tmp/keychain.keychain",
       });
 
-      const { writeFile } = await import("node:fs/promises");
-      // importToKeychain writes a temp file + the security import call
-      expect(writeFile).toHaveBeenCalled();
+      const { writeFile, mkdtemp, rm } = await import("node:fs/promises");
+      // importToKeychain writes the cert into a fresh private temp dir,
+      // not a guessable name in the shared tmpdir, and removes it after.
+      expect(mkdtemp).toHaveBeenCalledWith(expect.stringContaining("fastnode-cert-"));
+      expect(writeFile).toHaveBeenCalledWith(
+        expect.stringContaining("fastnode-cert-ABC123"),
+        expect.any(Buffer)
+      );
+      expect(rm).toHaveBeenCalledWith(expect.stringContaining("fastnode-cert-ABC123"), {
+        recursive: true,
+        force: true,
+      });
 
       Object.defineProperty(process, "platform", { value: originalPlatform });
     });
@@ -385,6 +500,7 @@ describe("cert module", () => {
       await revokeExpiredCertificates({ client, platform: "macos" });
       expect(client.certificates.list).toHaveBeenCalledWith({
         filter: { certificateType: ["MAC_APP_DISTRIBUTION"] },
+        limit: 200,
       });
     });
   });

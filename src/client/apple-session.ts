@@ -209,6 +209,9 @@ export async function beginLogin(config: {
   };
 
   if (response.status === 403) {
+    // Apple says why it refused, e.g. a locked Apple ID (fastlane d62bd38bd, #14387).
+    const info = describeServiceErrors(response.body);
+    if (info) throw new Error(`Apple refused to sign in. Apple provided the following error info: ${info}`);
     throw new Error(`Invalid username and password combination. Used '${config.email}' as the username.`);
   }
   if (response.status === 412) {
@@ -235,6 +238,7 @@ export async function beginLogin(config: {
 async function fetchTwoFactorChallenge(pending: PendingLogin): Promise<TwoFactorChallenge> {
   const r = await fetch(`${AUTH_BASE}`, { headers: buildAuthHeadersFromPending(pending) });
   const body = await appleJson(r, "two-factor challenge");
+  throwTwoFactorServiceErrors(body);
 
   const trustedPhoneNumbers = (body.trustedPhoneNumbers ?? []).map((p: any) => ({
     id: p.id, numberWithDialCode: p.numberWithDialCode, pushMode: p.pushMode,
@@ -250,6 +254,37 @@ async function fetchTwoFactorChallenge(pending: PendingLogin): Promise<TwoFactor
     codeLength,
     trustedPhoneNumbers,
   };
+}
+
+/** `message (code)` for each of Apple's `serviceErrors`, or null if none. */
+export function describeServiceErrors(body: unknown): string | null {
+  if (!body || typeof body !== "object") return null;
+  const errors = (body as { serviceErrors?: unknown }).serviceErrors;
+  const list = Array.isArray(errors) ? errors : errors ? [errors] : [];
+  const parts = list
+    .map((e: any) => [e?.message, e?.code !== undefined ? `(${e.code})` : undefined].filter(Boolean).join(" "))
+    .filter((t: string) => t.length > 0);
+  return parts.length > 0 ? parts.join(" ") : null;
+}
+
+/**
+ * When Apple answers the two-factor request without any way to verify — no
+ * trusted phone numbers and no trusted devices, only `serviceErrors` (e.g.
+ * -28248 when it cannot send the SMS code) — say what Apple said, plus a
+ * hint when the Apple ID has no trusted devices (fastlane f67340e15, #29443).
+ */
+function throwTwoFactorServiceErrors(body: any): void {
+  if (!body || typeof body !== "object") return;
+  const hasPhones = Array.isArray(body.trustedPhoneNumbers) && body.trustedPhoneNumbers.length > 0;
+  const hasDevices = Array.isArray(body.trustedDevices) && body.trustedDevices.length > 0;
+  if (hasPhones || hasDevices) return;
+  const info = describeServiceErrors(body);
+  if (!info) return;
+  let message = info;
+  if (body.noTrustedDevices) {
+    message += " This Apple ID has no trusted devices: signing in to it on an Apple device adds one.";
+  }
+  throw new Error(`Apple could not start two-factor authentication: ${message}`);
 }
 
 /**

@@ -7,6 +7,9 @@ vi.mock("node:fs/promises", () => ({
   writeFile: vi.fn().mockResolvedValue(undefined),
   mkdir: vi.fn().mockResolvedValue(undefined),
   unlink: vi.fn().mockResolvedValue(undefined),
+  chmod: vi.fn().mockResolvedValue(undefined),
+  rm: vi.fn().mockResolvedValue(undefined),
+  mkdtemp: vi.fn(async (prefix: string) => `${prefix}XYZ123`),
 }));
 
 // Mock CSR generation
@@ -20,9 +23,10 @@ vi.mock("../../src/cert/csr.js", () => ({
 
 // Mock child_process (for openssl p12 generation)
 vi.mock("node:child_process", () => ({
-  execFile: vi.fn((_cmd: string, _args: string[], cb: Function) =>
-    cb(null, "", "")
-  ),
+  execFile: vi.fn((...args: unknown[]) => {
+    const cb = args[args.length - 1] as Function;
+    cb(null, "", "");
+  }),
   execSync: vi.fn(),
 }));
 
@@ -257,23 +261,25 @@ describe("pem module", () => {
       expect(result.keyPath).toBeUndefined();
     });
 
-    it("generates p12 file by default", async () => {
-      const { execSync } = await import("node:child_process");
+    it("generates p12 file by default, without a shell", async () => {
+      const { execFile, execSync } = await import("node:child_process");
 
-      await createPushCertificate({
+      const result = await createPushCertificate({
         client,
         bundleIdentifier: "com.test.app",
         force: true,
       });
 
-      expect(execSync).toHaveBeenCalled();
-      const call = (execSync as ReturnType<typeof vi.fn>).mock.calls[0];
-      expect(call[0]).toContain("openssl pkcs12");
-      expect(call[0]).toContain("production_com.test.app_ios.p12");
+      expect(execSync).not.toHaveBeenCalled();
+      const call = (execFile as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(call[0]).toBe("openssl");
+      expect(call[1].slice(0, 2)).toEqual(["pkcs12", "-export"]);
+      expect(call[1]).toContain(`${process.cwd()}/production_com.test.app_ios.p12`);
+      expect(result.p12Path).toMatch(/production_com\.test\.app_ios\.p12$/);
     });
 
-    it("uses custom p12Password", async () => {
-      const { execSync } = await import("node:child_process");
+    it("passes p12Password through the environment, not argv", async () => {
+      const { execFile } = await import("node:child_process");
 
       await createPushCertificate({
         client,
@@ -282,12 +288,14 @@ describe("pem module", () => {
         p12Password: "mysecretpass",
       });
 
-      const call = (execSync as ReturnType<typeof vi.fn>).mock.calls[0];
-      expect(call[0]).toContain("pass:mysecretpass");
+      const call = (execFile as unknown as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(call[1].join(" ")).not.toContain("mysecretpass");
+      expect(call[1]).toContain("env:FASTNODE_P12_PASSWORD");
+      expect(call[2].env.FASTNODE_P12_PASSWORD).toBe("mysecretpass");
     });
 
     it("does not generate p12 when generateP12=false", async () => {
-      const { execSync } = await import("node:child_process");
+      const { execFile } = await import("node:child_process");
 
       const result = await createPushCertificate({
         client,
@@ -296,14 +304,14 @@ describe("pem module", () => {
         generateP12: false,
       });
 
-      expect(execSync).not.toHaveBeenCalled();
+      expect(execFile).not.toHaveBeenCalled();
       expect(result.p12Path).toBeUndefined();
     });
 
     it("handles openssl failure gracefully for p12 generation", async () => {
-      const { execSync } = await import("node:child_process");
-      (execSync as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        throw new Error("openssl not found");
+      const { execFile } = await import("node:child_process");
+      (execFile as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce((...args: unknown[]) => {
+        (args[args.length - 1] as Function)(new Error("openssl not found"));
       });
 
       const result = await createPushCertificate({
@@ -315,6 +323,25 @@ describe("pem module", () => {
       // Should not throw, p12Path should be undefined
       expect(result.p12Path).toBeUndefined();
       expect(result.pemPath).toMatch(/production_com\.test\.app_ios\.pem$/);
+    });
+
+    it("writes the PEM, .pkey and .p12 owner-only (0600)", async () => {
+      const { writeFile, chmod } = await import("node:fs/promises");
+
+      await createPushCertificate({
+        client,
+        bundleIdentifier: "com.test.app",
+        force: true,
+      });
+
+      for (const ext of [".pem", ".pkey", ".p12"]) {
+        const write = (writeFile as ReturnType<typeof vi.fn>).mock.calls.find(
+          (call: any[]) => String(call[0]).endsWith(`production_com.test.app_ios${ext}`)
+        );
+        expect(write, ext).toBeDefined();
+        expect(write![2]).toEqual({ mode: 0o600 });
+        expect(chmod).toHaveBeenCalledWith(write![0], 0o600);
+      }
     });
 
     it("uses custom outputDir", async () => {
@@ -378,7 +405,7 @@ describe("pem module", () => {
       expect(result.pemPath).toMatch(/website_com\.test\.app_ios\.pem$/);
     });
 
-    it("writes temp key file for p12 generation", async () => {
+    it("writes the temp key for p12 generation in a fresh private directory", async () => {
       const fs = await import("node:fs/promises");
 
       await createPushCertificate({
@@ -387,12 +414,21 @@ describe("pem module", () => {
         force: true,
       });
 
-      // Temp key file should be written before openssl call
+      expect(fs.mkdtemp).toHaveBeenCalledWith(expect.stringContaining("fastnode-pem-"));
       const tmpKeyCall = (fs.writeFile as ReturnType<typeof vi.fn>).mock.calls.find(
-        (call: any[]) => String(call[0]).endsWith(".tmp.key")
+        (call: any[]) => String(call[0]).includes("fastnode-pem-XYZ123")
       );
       expect(tmpKeyCall).toBeDefined();
-      expect(String(tmpKeyCall![0])).toContain("production_com.test.app_ios.tmp.key");
+      expect(tmpKeyCall![2]).toEqual({ mode: 0o600 });
+      // Nothing is written next to the output under a guessable name any more.
+      const besideOutput = (fs.writeFile as ReturnType<typeof vi.fn>).mock.calls.find(
+        (call: any[]) => String(call[0]).endsWith(".tmp.key")
+      );
+      expect(besideOutput).toBeUndefined();
+      expect(fs.rm).toHaveBeenCalledWith(expect.stringContaining("fastnode-pem-XYZ123"), {
+        recursive: true,
+        force: true,
+      });
     });
   });
 

@@ -9,6 +9,7 @@ import {
   resolveImageGroups,
   uploadAssetLibrary,
   categoryFor,
+  skipFramedOriginals,
 } from "../../src/deliver/assets.js";
 import { AppAssetLibraryPlacementsResource } from "../../src/resources/app-asset-library-placements.js";
 import { AppAssetLibrariesResource } from "../../src/resources/app-asset-libraries.js";
@@ -236,13 +237,116 @@ describe("uploadAssetLibrary", () => {
     expect(result.warnings.some((w) => w.includes("Apple allows 2"))).toBe(true);
   });
 
-  it("fails loudly when an upload operation is rejected", async () => {
+  it("warns, retries a failed file once, then skips it and goes on (fastlane f07ea36d7)", async () => {
+    mkdirSync(join(dir, "en-US/header"), { recursive: true });
+    mkdirSync(join(dir, "en-US/screenshots"), { recursive: true });
+    writeFileSync(join(dir, "en-US/header/hero.png"), png(3840, 1646));
+    writeFileSync(join(dir, "en-US/screenshots/01.png"), png(1320, 2868));
+    fetchMock.mockImplementation(async (url: string) =>
+      url.includes("hero.png") ? { ok: false, status: 403 } : { ok: true, status: 200 }
+    );
+    const client = mockClient();
+
+    const result = await uploadAssetLibrary({ client, appId: "app-1", versionId: "v-1", assetsPath: dir });
+
+    expect(fetchMock.mock.calls.filter((c) => String(c[0]).includes("hero.png"))).toHaveLength(2);
+    expect(result.warnings.some((w) => w.includes("hero.png") && w.includes("HTTP 403") && w.includes("retrying"))).toBe(true);
+    expect(result.warnings.some((w) => w.includes("hero.png") && w.includes("skipped"))).toBe(true);
+    expect(result.failed).toEqual(["en-US/header/hero.png"]);
+    // the other slot still went up
+    expect(result.placed).toBe(1);
+  });
+
+  it("succeeds when the retry of a failed file works", async () => {
     mkdirSync(join(dir, "en-US/header"), { recursive: true });
     writeFileSync(join(dir, "en-US/header/hero.png"), png(3840, 1646));
-    fetchMock.mockResolvedValue({ ok: false, status: 403 });
-    await expect(
-      uploadAssetLibrary({ client: mockClient(), appId: "app-1", versionId: "v-1", assetsPath: dir })
-    ).rejects.toThrow(/HTTP 403/);
+    const client = mockClient();
+    client.appAssetLibraryPlacements.create
+      .mockRejectedValueOnce(new Error("HTTP 500"))
+      .mockResolvedValueOnce({ id: "pl-ok" });
+
+    const result = await uploadAssetLibrary({ client, appId: "app-1", versionId: "v-1", assetsPath: dir });
+
+    expect(result.placed).toBe(1);
+    expect(result.failed).toEqual([]);
+    expect(result.warnings.some((w) => w.includes("retrying"))).toBe(true);
+  });
+
+  it("skips only screenshots that have a _framed copy (fastlane ad12792f9)", async () => {
+    mkdirSync(join(dir, "en-US/screenshots"), { recursive: true });
+    writeFileSync(join(dir, "en-US/screenshots/iPhone-01.png"), png(1320, 2868));
+    writeFileSync(join(dir, "en-US/screenshots/iPhone-01_FRAMED.png"), png(1320, 2868));
+    writeFileSync(join(dir, "en-US/screenshots/iPad-01.png"), png(2064, 2752));
+    const client = mockClient();
+
+    await uploadAssetLibrary({ client, appId: "app-1", versionId: "v-1", assetsPath: dir });
+
+    const names = client.appAssetLibraryImages.create.mock.calls.map((c) => c[0].fileName);
+    expect(names.sort()).toEqual(["iPad-01.png", "iPhone-01_FRAMED.png"]);
+  });
+
+  it("places on a custom product page's newest editable version, adding missing locales (fastlane 0c07bb5dc)", async () => {
+    mkdirSync(join(dir, "fr-FR/header"), { recursive: true });
+    writeFileSync(join(dir, "fr-FR/header/hero.png"), png(3840, 1646));
+    const client = mockClient();
+    const http = {
+      get: vi.fn().mockResolvedValue({
+        data: { id: "cpp-1", attributes: { name: "Tarot" }, relationships: { app: { data: { type: "apps", id: "app-1" } } } },
+      }),
+      all: vi.fn().mockImplementation(async (path: string) => {
+        if (path.endsWith("/appCustomProductPageVersions")) {
+          return [
+            { id: "cv-1", attributes: { version: "1", state: "APPROVED" } },
+            { id: "cv-2", attributes: { version: "2", state: "PREPARE_FOR_SUBMISSION" } },
+            { id: "cv-3", attributes: { version: "3", state: "READY_FOR_REVIEW" } },
+          ];
+        }
+        return http.post.mock.calls.length
+          ? [{ id: "cl-fr", attributes: { locale: "fr-FR" } }]
+          : [{ id: "cl-en", attributes: { locale: "en-US" } }];
+      }),
+      post: vi.fn().mockResolvedValue({ data: { id: "cl-fr" } }),
+    };
+    (client as unknown as { http: typeof http }).http = http;
+
+    const result = await uploadAssetLibrary({
+      client,
+      appId: "app-1",
+      versionId: "",
+      assetsPath: dir,
+      customProductPageId: "cpp-1",
+    });
+
+    expect(client.appAssetLibraries.refData).toHaveBeenCalledWith({ features: ["CUSTOM_PRODUCT_PAGES"] });
+    expect(client.appStoreVersions.getLocalizations).not.toHaveBeenCalled();
+    expect(result.customProductPageVersionId).toBe("cv-2");
+    expect(http.all).toHaveBeenCalledWith("/v1/appCustomProductPageVersions/cv-2/appCustomProductPageLocalizations", { limit: 200 });
+    expect(http.post.mock.calls[0][0]).toBe("/v1/appCustomProductPageLocalizations");
+    expect(http.post.mock.calls[0][1].data.attributes).toEqual({ locale: "fr-FR" });
+    expect(client.appAssetLibraryPlacements.create.mock.calls[0][0].target).toEqual({
+      kind: "appCustomProductPageLocalization",
+      id: "cl-fr",
+    });
+  });
+
+  it("refuses a custom product page of another app, or with no editable version", async () => {
+    const client = mockClient();
+    const http = {
+      get: vi.fn().mockResolvedValue({
+        data: { id: "cpp-1", attributes: { name: "Tarot" }, relationships: { app: { data: { type: "apps", id: "other" } } } },
+      }),
+      all: vi.fn().mockResolvedValue([{ id: "cv-1", attributes: { version: "1", state: "APPROVED" } }]),
+      post: vi.fn(),
+    };
+    (client as unknown as { http: typeof http }).http = http;
+    const run = () =>
+      uploadAssetLibrary({ client, appId: "app-1", versionId: "", assetsPath: dir, customProductPageId: "cpp-1" });
+
+    await expect(run()).rejects.toThrow(/does not belong to app app-1/);
+    http.get.mockResolvedValue({
+      data: { id: "cpp-1", attributes: { name: "Tarot" }, relationships: { app: { data: { type: "apps", id: "app-1" } } } },
+    });
+    await expect(run()).rejects.toThrow(/no version in PREPARE_FOR_SUBMISSION or REJECTED/);
   });
 
   it("reuses an asset already in the library instead of uploading again", async () => {
@@ -258,6 +362,28 @@ describe("uploadAssetLibrary", () => {
     expect(client.appAssetLibraryImages.create).not.toHaveBeenCalled();
     expect(result.reused).toBe(1);
     expect(client.appAssetLibraryPlacements.create.mock.calls[0][0].imageId).toBe("existing");
+  });
+});
+
+describe("skipFramedOriginals", () => {
+  it("skips an original only when its own framed copy exists, by name, any case and extension", () => {
+    expect(
+      skipFramedOriginals([
+        "iPhone 17 Pro Max-01{1320x2868}.png",
+        "iPhone 17 Pro Max-01{1320x2868}_framed.png",
+        "iPad Pro 13-inch (M5)-01{2064x2752}.png",
+        "Watch-01.PNG",
+        "a.jpg",
+        "A_Framed.png",
+      ])
+    ).toEqual({
+      kept: ["iPhone 17 Pro Max-01{1320x2868}_framed.png", "iPad Pro 13-inch (M5)-01{2064x2752}.png", "Watch-01.PNG", "A_Framed.png"],
+      skipped: ["iPhone 17 Pro Max-01{1320x2868}.png", "a.jpg"],
+    });
+  });
+
+  it("keeps everything without framed files", () => {
+    expect(skipFramedOriginals(["a.png", "b.png"]).skipped).toEqual([]);
   });
 });
 

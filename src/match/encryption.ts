@@ -1,5 +1,5 @@
 import { createCipheriv, createDecipheriv, pbkdf2Sync, randomBytes, createHash } from "node:crypto";
-import { readFile, writeFile, readdir, stat } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat, chmod } from "node:fs/promises";
 import { join, extname } from "node:path";
 
 const V2_PREFIX = "match_encrypted_v2__";
@@ -8,7 +8,8 @@ const PBKDF2_ITERATIONS = 10_000;
 const PBKDF2_HASH = "sha256";
 const PBKDF2_KEY_LEN = 32 + 12 + 24; // key(32) + iv(12) + authData(24) = 68
 
-const ENCRYPTABLE_EXTENSIONS = [".cer", ".p12", ".mobileprovision", ".provisionprofile", ".pkey", ".pem"];
+// `.key` is the unencrypted PEM private key cert writes next to a `.p12`.
+const ENCRYPTABLE_EXTENSIONS = [".cer", ".p12", ".mobileprovision", ".provisionprofile", ".pkey", ".pem", ".key"];
 
 // ── V2: AES-256-GCM with PBKDF2 ───────────────────────────────────────────
 
@@ -132,6 +133,11 @@ function isEncryptable(filePath: string): boolean {
   return ENCRYPTABLE_EXTENSIONS.includes(extname(filePath).toLowerCase());
 }
 
+/** Files that carry a private key once decrypted. */
+function holdsPrivateKey(filePath: string): boolean {
+  return [".p12", ".pkey", ".pem", ".key"].includes(extname(filePath).toLowerCase());
+}
+
 export async function decryptFiles(dir: string, password: string): Promise<void> {
   const entries = await readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
@@ -142,7 +148,14 @@ export async function decryptFiles(dir: string, password: string): Promise<void>
       const data = await readFile(fullPath);
       try {
         const decrypted = decrypt(data, password);
-        await writeFile(fullPath, decrypted);
+        if (holdsPrivateKey(fullPath)) {
+          // Decrypted keys are readable only by their owner (fastlane 8091d0e2c).
+          // chmod first, so the plaintext never sits under wider permissions.
+          await chmod(fullPath, 0o600);
+          await writeFile(fullPath, decrypted, { mode: 0o600 });
+        } else {
+          await writeFile(fullPath, decrypted);
+        }
       } catch {
         // File may not be encrypted, skip
       }

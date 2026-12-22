@@ -12,6 +12,12 @@ registerAction({
     if (params.channel) payload.channel = params.channel;
     if (params.username) payload.username = params.username;
     if (params.icon_url) payload.icon_url = params.icon_url;
+    if (params.icon_emoji) payload.icon_emoji = params.icon_emoji;
+    // Reply in a thread (fastlane 5e344a758). Sent as a string; empty is left out.
+    const threadTs = params.thread_ts ?? process.env.FL_SLACK_THREAD_TS;
+    if (threadTs !== undefined && threadTs !== null && String(threadTs) !== "") {
+      payload.thread_ts = String(threadTs);
+    }
 
     if (params.payload || params.attachment_properties) {
       payload.attachments = [

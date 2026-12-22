@@ -1,5 +1,9 @@
 export { CertificatesResource } from "./certificates.js";
 export { ProfilesResource } from "./profiles.js";
+export { PassTypeIdsResource } from "./pass-type-ids.js";
+export type { PassTypeId } from "./pass-type-ids.js";
+export { MerchantIdsResource } from "./merchant-ids.js";
+export type { MerchantId } from "./merchant-ids.js";
 export { BundleIdsResource } from "./bundle-ids.js";
 export { DevicesResource } from "./devices.js";
 export { AppsResource } from "./apps.js";

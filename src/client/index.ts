@@ -3,6 +3,8 @@ import { RequestClient } from "./request.js";
 import type { AppStoreConnectConfig, ListParams, RequestOptions } from "./types.js";
 import { CertificatesResource } from "../resources/certificates.js";
 import { ProfilesResource } from "../resources/profiles.js";
+import { PassTypeIdsResource } from "../resources/pass-type-ids.js";
+import { MerchantIdsResource } from "../resources/merchant-ids.js";
 import { BundleIdsResource } from "../resources/bundle-ids.js";
 import { DevicesResource } from "../resources/devices.js";
 import { AppsResource } from "../resources/apps.js";
@@ -80,6 +82,8 @@ export class AppStoreConnectClient {
 
   readonly certificates: CertificatesResource;
   readonly profiles: ProfilesResource;
+  readonly passTypeIds: PassTypeIdsResource;
+  readonly merchantIds: MerchantIdsResource;
   readonly bundleIds: BundleIdsResource;
   readonly devices: DevicesResource;
   readonly apps: AppsResource;
@@ -129,6 +133,8 @@ export class AppStoreConnectClient {
 
     this.certificates = new CertificatesResource(this.http);
     this.profiles = new ProfilesResource(this.http);
+    this.passTypeIds = new PassTypeIdsResource(this.http);
+    this.merchantIds = new MerchantIdsResource(this.http);
     this.bundleIds = new BundleIdsResource(this.http);
     this.devices = new DevicesResource(this.http);
     this.apps = new AppsResource(this.http);

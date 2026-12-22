@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { RequestClient } from "../../src/client/request.js";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { RequestClient, AppStoreConnectError } from "../../src/client/request.js";
 import { TokenManager } from "../../src/client/auth.js";
 
 // Mock TokenManager
@@ -209,6 +209,144 @@ describe("RequestClient", () => {
         (globalThis as any).setTimeout = originalSetTimeout;
         vi.unstubAllGlobals();
       }
+    });
+  });
+
+  // ── fastlane 6ca648a66 + 5a3b1a97e: retries and single-try POSTs ─────────
+  describe("5xx retries", () => {
+    const fail = (status: number) => ({
+      ok: false,
+      status,
+      headers: new Headers(),
+      json: () => Promise.resolve({ errors: [{ status: String(status), code: "X", title: "Server", detail: `boom ${status}` }] }),
+    });
+    const ok = () => ({ ok: true, status: 201, headers: new Headers(), json: () => Promise.resolve({ data: { id: "1" } }) });
+
+    let originalSetTimeout: typeof setTimeout;
+    beforeEach(() => {
+      originalSetTimeout = globalThis.setTimeout;
+      (globalThis as any).setTimeout = ((fn: () => void) => originalSetTimeout(fn, 0)) as typeof setTimeout;
+    });
+    afterEach(() => {
+      (globalThis as any).setTimeout = originalSetTimeout;
+      vi.unstubAllGlobals();
+    });
+
+    it("retries every 5xx for a POST by default", async () => {
+      const mockFetch = vi.fn().mockResolvedValueOnce(fail(500)).mockResolvedValueOnce(fail(504)).mockResolvedValueOnce(ok());
+      vi.stubGlobal("fetch", mockFetch);
+
+      const result = await client.post("/v1/things", { data: {} });
+      expect(result).toEqual({ data: { id: "1" } });
+      expect(mockFetch).toHaveBeenCalledTimes(3);
+    });
+
+    it("gives up after the default 6 tries", async () => {
+      const mockFetch = vi.fn().mockResolvedValue(fail(503));
+      vi.stubGlobal("fetch", mockFetch);
+
+      await expect(client.get("/v1/apps")).rejects.toThrow("boom 503");
+      expect(mockFetch).toHaveBeenCalledTimes(6);
+    });
+
+    it("retry:false sends a POST once, even for a 502 'Could not process'", async () => {
+      const mockFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        headers: new Headers(),
+        json: () => Promise.resolve({ message: "Could not process this request" }),
+      });
+      vi.stubGlobal("fetch", mockFetch);
+
+      const err: any = await client.post("/v1/certificates", { data: {} }, { retry: false }).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AppStoreConnectError);
+      expect(err.status).toBe(502);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("tries:N caps the 5xx attempts", async () => {
+      const mockFetch = vi.fn().mockResolvedValue(fail(500));
+      vi.stubGlobal("fetch", mockFetch);
+
+      await expect(client.post("/v1/things", {}, { tries: 2 })).rejects.toThrow("boom 500");
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("retry:false still refreshes the token once on a 401 (Apple processed nothing)", async () => {
+      const mockFetch = vi
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status: 401, headers: new Headers(), json: () => Promise.resolve({}) })
+        .mockResolvedValueOnce(ok());
+      vi.stubGlobal("fetch", mockFetch);
+
+      await client.post("/v1/certificates", {}, { retry: false });
+      expect(tokenManager.invalidate).toHaveBeenCalled();
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  // ── fastlane dfce6e20e: a cap on items, separate from the page size ──────
+  describe("all / paginate maxItems", () => {
+    const page = (ids: string[], next?: string) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: () =>
+        Promise.resolve({
+          data: ids.map((id) => ({ id })),
+          links: next ? { next: `https://api.appstoreconnect.apple.com/v1/builds?page[after]=${next}` } : {},
+        }),
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it("walks every page without a cap", async () => {
+      const mockFetch = vi.fn().mockResolvedValueOnce(page(["1", "2"], "c2")).mockResolvedValueOnce(page(["3"]));
+      vi.stubGlobal("fetch", mockFetch);
+
+      const items = await client.all<{ id: string }>("/v1/builds", { limit: 2 });
+      expect(items.map((i) => i.id)).toEqual(["1", "2", "3"]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("maxItems:1 stops after one item and asks for a page of one", async () => {
+      const mockFetch = vi.fn().mockResolvedValue(page(["1"], "c2"));
+      vi.stubGlobal("fetch", mockFetch);
+
+      const items = await client.all<{ id: string }>("/v1/builds", {}, { maxItems: 1 });
+      expect(items.map((i) => i.id)).toEqual(["1"]);
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(String(mockFetch.mock.calls[0][0])).toContain("limit=1");
+    });
+
+    it("maxItems larger than a page reads only the pages it needs", async () => {
+      const mockFetch = vi
+        .fn()
+        .mockResolvedValueOnce(page(["1", "2"], "c2"))
+        .mockResolvedValueOnce(page(["3", "4"], "c3"))
+        .mockResolvedValueOnce(page(["5"]));
+      vi.stubGlobal("fetch", mockFetch);
+
+      const items = await client.all<{ id: string }>("/v1/builds", { limit: 2 }, { maxItems: 3 });
+      expect(items.map((i) => i.id)).toEqual(["1", "2", "3"]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+      expect(String(mockFetch.mock.calls[0][0])).toContain("limit=2");
+    });
+
+    it("caps the page size at 200", async () => {
+      const mockFetch = vi.fn().mockResolvedValue(page([]));
+      vi.stubGlobal("fetch", mockFetch);
+
+      await client.all("/v1/builds", {}, { maxItems: 500 });
+      expect(String(mockFetch.mock.calls[0][0])).toContain("limit=200");
+    });
+
+    it("maxItems:0 fetches nothing", async () => {
+      const mockFetch = vi.fn();
+      vi.stubGlobal("fetch", mockFetch);
+      expect(await client.all("/v1/builds", {}, { maxItems: 0 })).toEqual([]);
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 });

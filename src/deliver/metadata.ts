@@ -30,8 +30,19 @@ export interface ReviewInformation {
   notes?: string;
 }
 
+export type LocalizedFields = Omit<LocalizedMetadata, "locale">;
+
+/** Folder whose values fill the fields a locale leaves out. Never a real locale. */
+export const DEFAULT_LOCALE_DIR = "default";
+
 export interface MetadataSet {
+  /** Real locales only; `default/` values are already merged into them. */
   localizations: LocalizedMetadata[];
+  /**
+   * Values from `metadata/default/`. Fill any field a locale leaves out,
+   * including locales that exist only on App Store Connect (fastlane 8316fa05c).
+   */
+  defaults?: LocalizedFields;
   copyright?: string;
   /** Typed review information extracted from `review_information/`. */
   reviewInformation?: ReviewInformation;
@@ -110,28 +121,50 @@ export async function loadMetadata(metadataPath: string): Promise<MetadataSet> {
   }
 
   // Read locale directories
+  let defaults: LocalizedFields | undefined;
   const entries = await readdir(metadataPath, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     if (entry.name === "review_information" || entry.name === "trade_representative_contact_information") continue;
 
-    const locale = entry.name;
-    const localeDir = join(metadataPath, locale);
-    const localization: LocalizedMetadata = { locale };
-
-    for (const [filename, key] of Object.entries(LOCALE_FILES)) {
-      try {
-        const content = (await readFile(join(localeDir, filename), "utf-8")).trim();
-        if (content) {
-          (localization as any)[key] = content;
-        }
-      } catch {
-        // File doesn't exist — optional
-      }
+    const fields = await readLocaleFields(join(metadataPath, entry.name));
+    if (entry.name === DEFAULT_LOCALE_DIR) {
+      defaults = fields;
+      continue;
     }
-
-    localizations.push(localization);
+    localizations.push({ locale: entry.name, ...fields });
   }
 
-  return { localizations, copyright, reviewInfo, reviewInformation };
+  if (defaults && Object.keys(defaults).length) {
+    for (let i = 0; i < localizations.length; i++) {
+      localizations[i] = applyDefaults(localizations[i], defaults);
+    }
+  } else {
+    defaults = undefined;
+  }
+
+  return { localizations, copyright, reviewInfo, reviewInformation, ...(defaults ? { defaults } : {}) };
+}
+
+async function readLocaleFields(localeDir: string): Promise<LocalizedFields> {
+  const fields: Record<string, string> = {};
+  for (const [filename, key] of Object.entries(LOCALE_FILES)) {
+    try {
+      const content = (await readFile(join(localeDir, filename), "utf-8")).trim();
+      if (content) fields[key] = content;
+    } catch {
+      // File doesn't exist — optional
+    }
+  }
+  return fields as LocalizedFields;
+}
+
+/** Fill the fields `loc` leaves empty with the `default/` values. */
+export function applyDefaults<T extends LocalizedFields>(loc: T, defaults: LocalizedFields | undefined): T {
+  if (!defaults) return loc;
+  const out: Record<string, unknown> = { ...loc };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (value && !out[key]) out[key] = value;
+  }
+  return out as T;
 }

@@ -1,6 +1,7 @@
 import { registerAction } from "../index.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { envTruthy } from "../../cli/options.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,21 +57,20 @@ registerAction({
   },
 });
 
+/** Variables CI services set; any one of them truthy means CI. */
+export const CI_ENV_VARS = [
+  "CI", "CONTINUOUS_INTEGRATION", "GITHUB_ACTIONS", "CIRCLECI", "TRAVIS", "JENKINS_URL",
+  "JENKINS_HOME", "BITRISE_IO", "BUILDKITE", "GITLAB_CI", "TEAMCITY_VERSION",
+  "CODEBUILD_BUILD_ARN", "XCS", "APPCENTER_BUILD_ID", "TF_BUILD",
+] as const;
+
 registerAction({
   name: "is_ci",
   aliases: ["is_ci?"],
   description: "Check if running in a CI environment",
   async run() {
-    return !!(
-      process.env.CI ||
-      process.env.CONTINUOUS_INTEGRATION ||
-      process.env.GITHUB_ACTIONS ||
-      process.env.CIRCLECI ||
-      process.env.TRAVIS ||
-      process.env.JENKINS_URL ||
-      process.env.BITRISE_IO ||
-      process.env.BUILDKITE
-    );
+    // fastlane Helper.ci? with Env.truthy? (a5818f305): CI=false or CI=0 is not CI.
+    return CI_ENV_VARS.some((name) => envTruthy(name));
   },
 });
 

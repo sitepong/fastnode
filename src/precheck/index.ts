@@ -29,6 +29,12 @@ export interface ValidationIssue {
   locale?: string;
 }
 
+export function latestVersion<V extends { attributes: { createdDate?: string | null } }>(versions: V[]): V {
+  return versions.reduce((best, v) =>
+    Date.parse(v.attributes.createdDate ?? "") > Date.parse(best.attributes.createdDate ?? "") ? v : best
+  );
+}
+
 export async function validateMetadata(
   options: PrecheckOptions
 ): Promise<ValidationResult> {
@@ -48,7 +54,8 @@ export async function validateMetadata(
     throw new Error("No app store version found");
   }
 
-  const version = versions[0];
+  // The API's order is not newest-first: take the most recently created version.
+  const version = latestVersion(versions);
   const localizations = await options.client.appStoreVersions.getLocalizations(version.id);
 
   // Determine which rules to run

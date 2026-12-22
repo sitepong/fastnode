@@ -148,3 +148,22 @@ describe("TokenManager", () => {
     expect(payload.sub).toBeUndefined();
   });
 });
+
+describe("TokenManager id trimming (fastlane af5d8bd79)", () => {
+  it("trims whitespace around the key id and issuer id", async () => {
+    const token = await new TokenManager({
+      keyId: "  KEY123\n",
+      issuerId: "\tissuer-1 \n",
+      privateKey: TEST_PRIVATE_KEY,
+    }).getToken();
+    expect(decodeProtectedHeader(token).kid).toBe("KEY123");
+    expect(decodeJwt(token).iss).toBe("issuer-1");
+  });
+
+  it("treats a blank issuer as an individual key (sub=user, no iss)", async () => {
+    const token = await new TokenManager({ keyId: "KEY123", issuerId: "   ", privateKey: TEST_PRIVATE_KEY }).getToken();
+    const payload = decodeJwt(token);
+    expect(payload.iss).toBeUndefined();
+    expect(payload.sub).toBe("user");
+  });
+});

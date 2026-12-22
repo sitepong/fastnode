@@ -12,6 +12,7 @@ import {
   eraseSimulator,
 } from "./simulator.js";
 import type { SimDevice } from "./simulator.js";
+import { splitXcargs } from "../gym/xcargs.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -49,7 +50,10 @@ export interface SnapshotOptions {
   derivedDataPath?: string;
   testPlan?: string;
   configuration?: string;
-  xcargs?: string;
+  /** Extra xcodebuild args: a shell-style string (quotes respected) or an already split array. */
+  xcargs?: string | string[];
+  /** Run the simulator under Rosetta 2 on Apple Silicon (`ARCHS=x86_64`). */
+  runRosettaSimulator?: boolean;
   onOutput?: (chunk: string) => void;
 }
 
@@ -318,7 +322,7 @@ function runXcodebuildTest(
   });
 }
 
-function buildXcodebuildArgs(
+export function buildXcodebuildArgs(
   udid: string,
   derivedDataPath: string,
   options: SnapshotOptions,
@@ -359,10 +363,12 @@ function buildXcodebuildArgs(
     args.push("SNAPSHOT_LAUNCH_ARGUMENTS=" + launchArgsStr);
   }
 
-  if (options.xcargs) {
-    // Split xcargs by spaces (simple split, doesn't handle quoted strings)
-    args.push(...options.xcargs.split(/\s+/).filter(Boolean));
+  // Explicitly run the simulator in Rosetta (needed for Xcode 14.3 and up)
+  if (options.runRosettaSimulator) {
+    args.push("ARCHS=x86_64");
   }
+
+  args.push(...splitXcargs(options.xcargs));
 
   return args;
 }

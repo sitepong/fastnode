@@ -275,3 +275,60 @@ describe("writeExportOptionsPlist", () => {
     expect(written).toContain("<string>TEAM</string>");
   });
 });
+
+import {
+  XCODE_16_EXPORT_METHODS,
+  DEFAULT_EXPORT_METHOD,
+  legacyExportMethod,
+  exportMethodForProfileType,
+  deprecatedExportMethodWarning,
+} from "../../src/gym/export-options.js";
+
+describe("Xcode 16 export method names", () => {
+  it("defaults to app-store-connect", () => {
+    expect(DEFAULT_EXPORT_METHOD).toBe("app-store-connect");
+  });
+
+  it("maps old names to new ones and back", () => {
+    expect(XCODE_16_EXPORT_METHODS).toEqual({
+      "app-store": "app-store-connect",
+      "ad-hoc": "release-testing",
+      development: "debugging",
+    });
+    expect(legacyExportMethod("app-store-connect")).toBe("app-store");
+    expect(legacyExportMethod("release-testing")).toBe("ad-hoc");
+    expect(legacyExportMethod("debugging")).toBe("development");
+    expect(legacyExportMethod("enterprise")).toBe("enterprise");
+    expect(exportMethodForProfileType("app-store")).toBe("app-store-connect");
+    expect(exportMethodForProfileType("developer-id")).toBe("developer-id");
+  });
+
+  it("warns for old names only", () => {
+    expect(deprecatedExportMethodWarning("ad-hoc")).toBe(
+      "The export method 'ad-hoc' is deprecated since Xcode 16, use 'release-testing' instead",
+    );
+    expect(deprecatedExportMethodWarning("release-testing")).toBeNull();
+    expect(deprecatedExportMethodWarning("enterprise")).toBeNull();
+    expect(deprecatedExportMethodWarning(undefined)).toBeNull();
+  });
+
+  it("passes the method to Xcode unchanged, old or new", () => {
+    expect(buildExportOptions({ exportMethod: "app-store" }).method).toBe("app-store");
+    expect(buildExportOptions({ exportMethod: "app-store-connect" }).method).toBe("app-store-connect");
+    expect(buildExportOptions({ exportMethod: "release-testing" }).method).toBe("release-testing");
+    expect(buildExportOptions({ exportMethod: "debugging" }).method).toBe("debugging");
+  });
+
+  it("sets upload keys for app-store and app-store-connect only", () => {
+    for (const m of ["app-store", "app-store-connect"] as const) {
+      const o = buildExportOptions({ exportMethod: m, includeSymbols: false, includeBitcode: true });
+      expect(o.uploadSymbols).toBe(false);
+      expect(o.uploadBitcode).toBe(true);
+    }
+    for (const m of ["ad-hoc", "release-testing", "development", "debugging", "enterprise", "developer-id"] as const) {
+      const o = buildExportOptions({ exportMethod: m });
+      expect(o.uploadSymbols).toBeUndefined();
+      expect(o.uploadBitcode).toBeUndefined();
+    }
+  });
+});

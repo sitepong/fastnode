@@ -35,7 +35,8 @@ export interface DeviceFrame {
   /** Screen-within-frame offset in pixels. */
   screenOffsetX: number;
   screenOffsetY: number;
-  platform: "ios" | "android" | "mac";
+  /** "any" devices (e.g. Windows tablets) are only matched by filename, never by size. */
+  platform: "ios" | "android" | "mac" | "any";
   /** Optional PPI from Fastlane. */
   ppi?: number;
   /** Default color from Fastlane. */
@@ -49,7 +50,7 @@ interface ComputeInput {
   resolutions: Array<[number, number]>;
   ppi?: number;
   color?: string;
-  platform: "ios" | "android" | "mac";
+  platform: "ios" | "android" | "mac" | "any";
   style: "edge" | "bezel" | "tablet" | "mac";
 }
 
@@ -131,6 +132,15 @@ function buildFrame(d: ComputeInput): DeviceFrame {
  * newest/highest priority device when multiple match.
  */
 export const DEVICE_FRAMES: DeviceFrame[] = [
+  // ── iPhone Duo (foldable: outer and inner screens) ──
+  buildFrame({ id: "iphone-duo-outer", name: "iPhone Duo Outer", priority: 16, resolutions: [[1398, 2034], [2034, 1398]], ppi: 460, color: "Night Sky", platform: "ios", style: "edge" }),
+  buildFrame({ id: "iphone-duo-inner", name: "iPhone Duo Inner", priority: 16, resolutions: [[2007, 2853], [2853, 2007]], ppi: 460, color: "Night Sky", platform: "ios", style: "edge" }),
+
+  // ── iPhone 17 (above the 16s; the Pro wins 1206x2622 ties by coming first) ──
+  buildFrame({ id: "iphone17-pro-max", name: "iPhone 17 Pro Max", priority: 15, resolutions: [[1320, 2868], [2868, 1320]], ppi: 460, color: "Silver", platform: "ios", style: "edge" }),
+  buildFrame({ id: "iphone-17-pro", name: "iPhone 17 Pro", priority: 15, resolutions: [[1206, 2622], [2622, 1206]], ppi: 460, color: "Silver", platform: "ios", style: "edge" }),
+  buildFrame({ id: "iphone-17", name: "iPhone 17", priority: 15, resolutions: [[1206, 2622], [2622, 1206]], ppi: 460, color: "Black", platform: "ios", style: "edge" }),
+
   // ── iPhones 15/16 (post-Fastlane) ──
   buildFrame({ id: "iphone16-pro-max", name: "iPhone 16 Pro Max", priority: 14, resolutions: [[1320, 2868], [2868, 1320]], ppi: 460, color: "Black Titanium", platform: "ios", style: "edge" }),
   buildFrame({ id: "iphone-16-pro", name: "iPhone 16 Pro", priority: 14, resolutions: [[1206, 2622], [2622, 1206]], ppi: 460, color: "Black Titanium", platform: "ios", style: "edge" }),
@@ -151,7 +161,7 @@ export const DEVICE_FRAMES: DeviceFrame[] = [
   buildFrame({ id: "iphone-13", name: "iPhone 13", priority: 11, resolutions: [[1170, 2532], [2532, 1170]], ppi: 460, color: "Midnight", platform: "ios", style: "edge" }),
   buildFrame({ id: "iphone-13-mini", name: "iPhone 13 Mini", priority: 11, resolutions: [[1080, 2340], [2340, 1080]], ppi: 476, color: "Midnight", platform: "ios", style: "edge" }),
   buildFrame({ id: "iphone12-pro-max", name: "iPhone 12 Pro Max", priority: 10, resolutions: [[1284, 2778], [2778, 1284]], ppi: 458, color: "Graphite", platform: "ios", style: "edge" }),
-  buildFrame({ id: "iphone-12-pro", name: "iPhone 12 Pro", priority: 10, resolutions: [[1170, 2532], [2532, 1170]], ppi: 460, color: "Space Gray", platform: "ios", style: "edge" }),
+  buildFrame({ id: "iphone-12-pro", name: "iPhone 12 Pro", priority: 10, resolutions: [[1170, 2532], [2532, 1170]], ppi: 460, color: "Graphite", platform: "ios", style: "edge" }),
   buildFrame({ id: "iphone-12", name: "iPhone 12", priority: 10, resolutions: [[1170, 2532], [2532, 1170]], ppi: 460, color: "Black", platform: "ios", style: "edge" }),
   buildFrame({ id: "iphone-12-mini", name: "iPhone 12 Mini", priority: 10, resolutions: [[1125, 2436], [2436, 1125]], ppi: 476, color: "Black", platform: "ios", style: "edge" }),
   buildFrame({ id: "iphone11-pro-max", name: "iPhone 11 Pro Max", priority: 9, resolutions: [[1242, 2688], [2688, 1242]], ppi: 458, color: "Space Gray", platform: "ios", style: "edge" }),
@@ -172,6 +182,7 @@ export const DEVICE_FRAMES: DeviceFrame[] = [
   buildFrame({ id: "iphone-5c", name: "iPhone 5c", priority: 2, resolutions: [[640, 1136], [1136, 640]], ppi: 326, color: "White", platform: "ios", style: "bezel" }),
 
   // ── iPads ──
+  buildFrame({ id: "ipad-pro-13-m5", name: "iPad Pro 13-inch M5", priority: 6, resolutions: [[2064, 2752], [2752, 2064]], ppi: 264, color: "Black", platform: "ios", style: "tablet" }),
   buildFrame({ id: "ipadPro11", name: "iPad Pro 11-inch", priority: 1, resolutions: [[1668, 2388], [2388, 1668]], ppi: 265, color: "Space Gray", platform: "ios", style: "tablet" }),
   buildFrame({ id: "ipadPro129", name: "iPad Pro 12.9-inch 4th generation", priority: 5, resolutions: [[2048, 2732], [2732, 2048]], ppi: 264, color: "Space Gray", platform: "ios", style: "tablet" }),
   buildFrame({ id: "ipadPro129-3gen", name: "iPad Pro 12.9-inch 3rd generation", priority: 4, resolutions: [[2048, 2732], [2732, 2048]], ppi: 264, color: "Space Gray", platform: "ios", style: "tablet" }),
@@ -221,6 +232,9 @@ export const DEVICE_FRAMES: DeviceFrame[] = [
   buildFrame({ id: "samsung-galaxy-s-duos", name: "Samsung Galaxy S Duos", priority: 3, resolutions: [[480, 800], [800, 480]], ppi: 233, platform: "android", style: "bezel" }),
   buildFrame({ id: "samsung-galaxy-grand-prime", name: "Samsung Galaxy Grand Prime", priority: 5, resolutions: [[540, 960], [960, 540]], ppi: 220, color: "Black", platform: "android", style: "bezel" }),
 
+  // ── Windows ──
+  buildFrame({ id: "surface-pro-x", name: "Surface Pro X", priority: 1, resolutions: [[1920, 2880], [2880, 1920]], ppi: 267, color: "Black", platform: "any", style: "tablet" }),
+
   // ── Xiaomi ──
   buildFrame({ id: "xiaomi-mi-mix-alpha", name: "Xiaomi Mi Mix Alpha", priority: 1, resolutions: [[2088, 2250], [2250, 2088]], ppi: 388, platform: "android", style: "edge" }),
 ];
@@ -235,6 +249,8 @@ export function detectDeviceFromDimensions(
 ): DeviceFrame | null {
   let best: DeviceFrame | null = null;
   for (const device of DEVICE_FRAMES) {
+    // Platform-agnostic devices (Surface Pro X) are only detected by filename
+    if (device.platform === "any") continue;
     for (const [w, h] of device.screenResolutions) {
       if (w === width && h === height) {
         if (!best || device.priority > best.priority) best = device;

@@ -145,15 +145,16 @@ describe("SimulatorManager", () => {
   });
 
   describe("boot", () => {
-    it("calls xcrun simctl boot", async () => {
+    it("boots headlessly and waits with simctl bootstatus -b", async () => {
       mockExecFile.mockResolvedValue({ stdout: "", stderr: "" } as any);
 
       await manager.boot("UUID-123");
 
       expect(mockExecFile).toHaveBeenCalledWith("xcrun", [
         "simctl",
-        "boot",
+        "bootstatus",
         "UUID-123",
+        "-b",
       ]);
     });
 
@@ -165,16 +166,29 @@ describe("SimulatorManager", () => {
       await expect(manager.boot("UUID-123")).resolves.toBeUndefined();
     });
 
-    it("rethrows other errors", async () => {
+    it("surfaces a failed boot with simctl's output", async () => {
+      mockExecFile.mockRejectedValue(
+        Object.assign(new Error("Command failed: xcrun simctl bootstatus"), {
+          stdout: "",
+          stderr: "Invalid device: UUID-123\n",
+        })
+      );
+
+      await expect(manager.boot("UUID-123")).rejects.toThrow(
+        "Unable to boot simulator UUID-123: Invalid device: UUID-123"
+      );
+    });
+
+    it("falls back to the error message when simctl printed nothing", async () => {
       mockExecFile.mockRejectedValue(new Error("Device not found"));
 
-      await expect(manager.boot("UUID-123")).rejects.toThrow("Device not found");
+      await expect(manager.boot("UUID-123")).rejects.toThrow(/Unable to boot simulator UUID-123: Device not found/);
     });
 
     it("handles non-Error throws", async () => {
       mockExecFile.mockRejectedValue("string error");
 
-      await expect(manager.boot("UUID-123")).rejects.toBe("string error");
+      await expect(manager.boot("UUID-123")).rejects.toThrow("Unable to boot simulator UUID-123: string error");
     });
   });
 

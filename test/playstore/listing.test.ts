@@ -196,3 +196,34 @@ describe("track countries", () => {
     expect(l.tracks.find((t) => t.track === "beta")!.countries).toBeNull();
   });
 });
+
+describe("listPlayReleases (fastlane 0d783350c)", () => {
+  it("reads a track's release summaries without opening an edit", async () => {
+    const calls = fakePlay((c) => {
+      if (c.url.endsWith("/tracks/production/releases")) {
+        return {
+          body: {
+            releases: [
+              { releaseName: "1.0.0", releaseLifecycleState: "PUBLISHED", track: "production", activeArtifacts: [{ versionCode: "42" }] },
+            ],
+          },
+        };
+      }
+      return undefined;
+    });
+    const { listPlayReleases } = await import("../../src/playstore/index.js");
+    const r = await listPlayReleases(auth, "production");
+    expect(r).toEqual([{ track: "production", releaseName: "1.0.0", releaseLifecycleState: "PUBLISHED", versionCodes: ["42"] }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.acme.app/tracks/production/releases");
+    expect(calls.some((c) => c.url.includes("/edits"))).toBe(false);
+  });
+
+  it("returns [] when there are no releases or no releases key", async () => {
+    const { listPlayReleases } = await import("../../src/playstore/index.js");
+    fakePlay(() => ({ body: { releases: [] } }));
+    expect(await listPlayReleases(auth, "internal")).toEqual([]);
+    fakePlay(() => ({ body: {} }));
+    expect(await listPlayReleases(auth, "internal")).toEqual([]);
+  });
+});

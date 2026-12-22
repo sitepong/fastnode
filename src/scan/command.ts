@@ -1,3 +1,5 @@
+import { splitXcargs } from "../gym/xcargs.js";
+
 export interface TestCommandOptions {
   scheme?: string;
   workspace?: string;
@@ -11,8 +13,14 @@ export interface TestCommandOptions {
   derivedDataPath?: string;
   resultBundlePath?: string;
   codeCoverage?: boolean;
-  xcargs?: string;
+  /** Extra xcodebuild args: a shell-style string (quotes respected) or an already split array. */
+  xcargs?: string | string[];
   clean?: boolean;
+  /**
+   * `-collect-test-diagnostics`: whether verbose, long-running diagnostics
+   * (sysdiagnoses, log archives) are collected. Unset uses the test plan's value.
+   */
+  collectTestDiagnostics?: CollectTestDiagnostics;
   // ── Parallel testing (Fastlane scan parity) ──────────────────────────────
   /** Enable `-parallel-testing-enabled YES`. */
   parallelTesting?: boolean;
@@ -26,6 +34,21 @@ export interface TestCommandOptions {
   addressSanitizer?: boolean;
   threadSanitizer?: boolean;
   undefinedBehaviorSanitizer?: boolean;
+}
+
+export type CollectTestDiagnostics = "on-failure" | "never";
+
+/**
+ * The `-destination` for a simulator given by name, or by "Name (version)"
+ * (e.g. "iPhone 16 (18.2)" → `platform=iOS Simulator,name=iPhone 16,OS=18.2`),
+ * so one simulator is picked when several share a name.
+ */
+export function simulatorDestination(device: string): string {
+  const match = /^(.*\S)\s*\(([\d.]+)\)\s*$/.exec(device.trim());
+  if (match) {
+    return `platform=iOS Simulator,name=${match[1]},OS=${match[2]}`;
+  }
+  return `platform=iOS Simulator,name=${device.trim()}`;
 }
 
 export function buildTestCommand(options: TestCommandOptions): string[] {
@@ -44,7 +67,7 @@ export function buildTestCommand(options: TestCommandOptions): string[] {
     args.push("-destination", options.destination);
   } else if (options.devices && options.devices.length > 0) {
     for (const device of options.devices) {
-      args.push("-destination", `platform=iOS Simulator,name=${device}`);
+      args.push("-destination", simulatorDestination(device));
     }
   }
 
@@ -97,7 +120,16 @@ export function buildTestCommand(options: TestCommandOptions): string[] {
     );
   }
 
-  if (options.xcargs) args.push(...options.xcargs.split(/\s+/));
+  if (options.collectTestDiagnostics !== undefined) {
+    if (options.collectTestDiagnostics !== "on-failure" && options.collectTestDiagnostics !== "never") {
+      throw new Error(
+        `Invalid collectTestDiagnostics '${String(options.collectTestDiagnostics)}', must be on-failure or never`,
+      );
+    }
+    args.push("-collect-test-diagnostics", options.collectTestDiagnostics);
+  }
+
+  args.push(...splitXcargs(options.xcargs));
 
   return args;
 }

@@ -82,12 +82,23 @@ export async function readBuildSettings(options: {
   return settings;
 }
 
-function replaceBuildSetting(content: string, key: string, value: string): string {
-  // Match: KEY = "value"; or KEY = value;
-  // Use negative lookbehind to avoid partial matches (e.g., PROVISIONING_PROFILE vs _SPECIFIER)
-  const regex = new RegExp(`(?<![A-Z_])(${key})\\s*=\\s*("[^"]*"|[^;]*);`, "g");
-  // Quote value if it contains non-alphanumeric chars or if the original was quoted
-  const needsQuotes = /[^A-Za-z0-9]/.test(value) || /\s/.test(value);
-  const quoted = needsQuotes ? `"${value}"` : value;
-  return content.replace(regex, `$1 = ${quoted};`);
+/**
+ * Rewrite every `KEY = value;` in a pbxproj, including its conditional variants
+ * such as `"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "...";` or
+ * `"DEVELOPMENT_TEAM[sdk=macosx*][arch=*]" = ABC;` (fastlane a43b8b8bf: a
+ * conditional team or identity left behind overrides the plain one for that SDK).
+ */
+export function replaceBuildSetting(content: string, key: string, value: string): string {
+  // Plain key (optionally quoted), or quoted key followed by one or more [cond=...] parts.
+  // The lookbehind/lookahead stop PROVISIONING_PROFILE matching PROVISIONING_PROFILE_SPECIFIER.
+  const regex = new RegExp(
+    `(?<![A-Za-z0-9_])("?)(${key}(?:\\[[^\\]\\n]*\\])*)\\1(?![A-Za-z0-9_])\\s*=\\s*("(?:[^"\\\\]|\\\\.)*"|[^;\\n]*);`,
+    "g",
+  );
+  // Quote value if it contains anything but letters and digits.
+  const needsQuotes = /[^A-Za-z0-9]/.test(value);
+  const escaped = value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  const rendered = needsQuotes ? `"${escaped}"` : value;
+  // A replacer function, so `$` in the value (e.g. "$(inherited)") is not read as a back-reference.
+  return content.replace(regex, (_m, quote: string, fullKey: string) => `${quote}${fullKey}${quote} = ${rendered};`);
 }

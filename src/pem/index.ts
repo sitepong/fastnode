@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { writeFile, mkdir, unlink } from "node:fs/promises";
+import { mkdir, rm, chmod } from "node:fs/promises";
 import { join } from "node:path";
 import type { AppStoreConnectClient } from "../client/index.js";
 import type { CertificateType } from "../types/index.js";
 import { generateCSR } from "../cert/csr.js";
+import { writeOwnerOnly, makeTempDir } from "../cert/owner-only.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -162,9 +163,10 @@ export async function createPushCertificate(
     certDer.toString("base64").match(/.{1,64}/g)!.join("\n") +
     "\n-----END CERTIFICATE-----";
 
-  // Write combined PEM (cert + key)
+  // Write combined PEM (cert + key). It carries the private key, so it, the
+  // .pkey and the .p12 are readable only by their owner (fastlane 8091d0e2c).
   const pemPath = join(outputDir, `${filenameBase}.pem`);
-  await writeFile(pemPath, certPem + "\n" + privateKey);
+  await writeOwnerOnly(pemPath, certPem + "\n" + privateKey);
 
   const result: PemResult = {
     pemPath,
@@ -174,7 +176,7 @@ export async function createPushCertificate(
   // Save private key
   if (savePrivateKey) {
     const keyPath = join(outputDir, `${filenameBase}.pkey`);
-    await writeFile(keyPath, privateKey);
+    await writeOwnerOnly(keyPath, privateKey);
     result.keyPath = keyPath;
   }
 
@@ -182,19 +184,34 @@ export async function createPushCertificate(
   if (generateP12) {
     const p12Path = join(outputDir, `${filenameBase}.p12`);
     const p12Password = options.p12Password ?? "";
+    // The key goes to a fresh private directory, not next to the output
+    // where a fixed name could be read or pre-created (fastlane ce16a0bdb).
+    // The password reaches openssl through its environment, not argv.
+    let tempDir: string | undefined;
     try {
-      const { execSync } = await import("node:child_process");
-      // Write private key to temp file
-      const keyTmpPath = join(outputDir, `${filenameBase}.tmp.key`);
-      await writeFile(keyTmpPath, privateKey);
-      execSync(
-        `openssl pkcs12 -export -inkey "${keyTmpPath}" -in "${pemPath}" -out "${p12Path}" -passout "pass:${p12Password}"`,
-        { stdio: "pipe" }
+      tempDir = await makeTempDir("fastnode-pem-");
+      const keyTmpPath = join(tempDir, "private.key");
+      await writeOwnerOnly(keyTmpPath, privateKey);
+      // Created owner-only first: openssl truncates it and keeps the mode.
+      await writeOwnerOnly(p12Path, "");
+      await execFileAsync(
+        "openssl",
+        [
+          "pkcs12", "-export",
+          "-inkey", keyTmpPath,
+          "-in", pemPath,
+          "-out", p12Path,
+          "-passout", "env:FASTNODE_P12_PASSWORD",
+        ],
+        { env: { ...process.env, FASTNODE_P12_PASSWORD: p12Password } }
       );
-      await unlink(keyTmpPath).catch(() => {});
+      await chmod(p12Path, 0o600);
       result.p12Path = p12Path;
     } catch {
       // openssl may not be available — p12 generation is optional
+      await rm(p12Path, { force: true }).catch(() => {});
+    } finally {
+      if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     }
   }
 

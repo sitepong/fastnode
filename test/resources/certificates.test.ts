@@ -141,8 +141,29 @@ describe("CertificatesResource", () => {
             csrContent: "-----BEGIN CERTIFICATE REQUEST-----\nMIIC...\n-----END CERTIFICATE REQUEST-----",
           },
         },
-      });
+      // Sent once: a 5xx may follow a certificate Apple already made.
+      }, { retry: false });
       expect(result).toEqual(cert);
+    });
+
+    it("links a pass type ID certificate", async () => {
+      http.post.mockResolvedValue({ data: makeCert() });
+
+      await certs.create({ certificateType: "PASS_TYPE_ID", csrContent: "CSR", passTypeId: "PT1" });
+
+      expect(http.post.mock.calls[0][1].data.relationships).toEqual({
+        passTypeId: { data: { type: "passTypeIds", id: "PT1" } },
+      });
+    });
+
+    it("links an Apple Pay certificate to its merchant ID", async () => {
+      http.post.mockResolvedValue({ data: makeCert() });
+
+      await certs.create({ certificateType: "APPLE_PAY", csrContent: "CSR", merchantId: "M1" });
+
+      expect(http.post.mock.calls[0][1].data.relationships).toEqual({
+        merchantId: { data: { type: "merchantIds", id: "M1" } },
+      });
     });
   });
 

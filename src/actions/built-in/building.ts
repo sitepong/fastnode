@@ -12,7 +12,7 @@ registerAction({
       workspace: params.workspace as string | undefined,
       project: params.project as string | undefined,
       configuration: params.configuration as string | undefined,
-      exportMethod: (params.export_method ?? "app-store") as ExportMethod,
+      exportMethod: (params.export_method ?? "app-store-connect") as ExportMethod,
       teamId: params.team_id as string | undefined,
       provisioningProfiles: params.export_options && typeof params.export_options === "object"
         ? (params.export_options as Record<string, unknown>).provisioningProfiles as Record<string, string> | undefined
@@ -21,7 +21,7 @@ registerAction({
       outputDirectory: params.output_directory as string | undefined,
       outputName: params.output_name as string | undefined,
       clean: params.clean as boolean | undefined,
-      xcargs: params.xcargs as string | undefined,
+      xcargs: params.xcargs as string | string[] | undefined,
       sdk: params.sdk as string | undefined,
       destination: params.destination as string | undefined,
       includeBitcode: params.include_bitcode as boolean | undefined,
@@ -32,6 +32,7 @@ registerAction({
     ctx.set("PKG_OUTPUT_PATH", result.pkgPath);
     ctx.set("DSYM_OUTPUT_PATH", result.dsymPath);
     ctx.set("XCODEBUILD_ARCHIVE", result.archivePath);
+    ctx.set("GYM_BUILD_TIME", result.buildTime);
     return result;
   },
 });

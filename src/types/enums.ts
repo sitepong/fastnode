@@ -11,7 +11,12 @@ export type CertificateType =
   | "DEVELOPER_ID_KEXT"
   | "DEVELOPER_ID_APPLICATION"
   | "DEVELOPER_ID_APPLICATION_G2"
-  | "DEVELOPER_ID_INSTALLER";
+  | "DEVELOPER_ID_INSTALLER"
+  // Linked to a pass type ID / merchant ID (fastlane e8f88a605).
+  | "PASS_TYPE_ID"
+  | "PASS_TYPE_ID_WITH_NFC"
+  | "APPLE_PAY"
+  | "APPLE_PAY_MERCHANT_IDENTITY";
 
 // ── Profile Types ──────────────────────────────────────────────────────────
 
@@ -88,7 +93,7 @@ export type CapabilityType =
   | "USER_MANAGEMENT"
   | "APPLE_ID_AUTH"
   | "MARZIPAN"
-  | "DRIVERKIT"
+  | "DRIVERKIT_PUBLIC"
   | "USERNOTIFICATIONS_COMMUNICATION"
   | "GROUP_ACTIVITIES"
   | "HEALTHKIT_RECALIBRATE_ESTIMATES"
@@ -109,16 +114,54 @@ export type CapabilityType =
   | "CARPLAY_VOIP"
   | "CRITICAL_ALERTS"
   | "HOTSPOT_HELPER_MANAGED"
-  | "DRIVERKIT_ENDPOINT_SECURITY"
-  | "DRIVERKIT_HID_DEVICE"
-  | "DRIVERKIT_NETWORKING"
-  | "DRIVERKIT_SERIAL"
-  | "DRIVERKIT_HID_EVENT_SERVICE"
-  | "DRIVERKIT_HID"
+  // The Developer Portal renamed the DriverKit capabilities and refuses the
+  // old IDs (fastlane c2d441687, #30702): DRIVERKIT is DRIVERKIT_PUBLIC above.
+  | "DRIVERKIT_ENDPOINT_SECURITY_PUB"
+  | "DRIVERKIT_FAMILY_HIDDEVICE_PUB"
+  | "DRIVERKIT_FAMILY_NETWORKING_PUB"
+  | "DRIVERKIT_FAMILY_SERIAL_PUB"
+  | "DRIVERKIT_FAMILY_HIDEVENTSERVICE_PUB"
+  | "DRIVERKIT_TRANSPORT_HID_PUB"
   | "IPAD_CAMERA_MULTITASKING"
   | "SFUNIVERSALLINK_API"
   | "VP9_DECODER"
   | "DECLARED_AGE_RANGE";
+
+/**
+ * The 28 values of the App Store Connect API's own `CapabilityType` enum
+ * (spec 4.6.1). An API key can enable only these; every other capability
+ * above needs an Apple ID (portal) session. fastlane b1bcabf79.
+ */
+export const ASC_API_CAPABILITY_TYPES: readonly CapabilityType[] = [
+  "ICLOUD",
+  "IN_APP_PURCHASE",
+  "GAME_CENTER",
+  "PUSH_NOTIFICATIONS",
+  "WALLET",
+  "INTER_APP_AUDIO",
+  "MAPS",
+  "ASSOCIATED_DOMAINS",
+  "PERSONAL_VPN",
+  "APP_GROUPS",
+  "HEALTHKIT",
+  "HOMEKIT",
+  "WIRELESS_ACCESSORY_CONFIGURATION",
+  "APPLE_PAY",
+  "DATA_PROTECTION",
+  "SIRIKIT",
+  "NETWORK_EXTENSIONS",
+  "MULTIPATH",
+  "HOT_SPOT",
+  "NFC_TAG_READING",
+  "CLASSKIT",
+  "AUTOFILL_CREDENTIAL_PROVIDER",
+  "ACCESS_WIFI_INFORMATION",
+  "NETWORK_CUSTOM_PROTOCOL",
+  "COREMEDIA_HLS_LOW_LATENCY",
+  "SYSTEM_EXTENSION_INSTALL",
+  "USER_MANAGEMENT",
+  "APPLE_ID_AUTH",
+];
 
 /** Settings keys for capabilities that require extra configuration. */
 export type CapabilitySettingsKey =
@@ -161,13 +204,17 @@ export type BetaReviewState =
 // ── Export Method ──────────────────────────────────────────────────────────
 
 export type ExportMethod =
+  | "app-store-connect"
+  | "release-testing"
+  | "debugging"
   | "app-store"
   | "ad-hoc"
   | "development"
   | "enterprise"
   | "validation"
   | "package"
-  | "developer-id";
+  | "developer-id"
+  | "mac-application";
 
 // ── App Store Version ──────────────────────────────────────────────────────
 

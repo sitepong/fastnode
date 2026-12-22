@@ -575,6 +575,40 @@ describe("sigh module", () => {
       Object.defineProperty(process, "platform", { value: originalPlatform });
     });
 
+    it("asks for both Developer ID Application types for MAC_APP_DIRECT and dedupes by id (fastlane 321d1b1e4)", async () => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, "platform", { value: "linux" });
+
+      (client.profiles.list as ReturnType<typeof vi.fn>).mockResolvedValue([]);
+      (client.bundleIds.find as ReturnType<typeof vi.fn>).mockResolvedValue(
+        makeBundleId("bid-1", "com.test.app")
+      );
+      // The G2 query also returns the plain DEVELOPER_ID_APPLICATION certificate.
+      (client.certificates.list as ReturnType<typeof vi.fn>).mockResolvedValue([
+        makeCert("g2", futureDate()),
+        makeCert("g1", futureDate()),
+        makeCert("g1", futureDate()),
+      ]);
+      (client.profiles.create as ReturnType<typeof vi.fn>).mockResolvedValue(makeProfile("p-new"));
+
+      await createProfile({
+        client,
+        ...baseOpts,
+        profileType: "MAC_APP_DIRECT",
+        force: true,
+        includeAllCertificates: true,
+      });
+
+      expect(client.certificates.list).toHaveBeenCalledWith({
+        filter: { certificateType: ["DEVELOPER_ID_APPLICATION", "DEVELOPER_ID_APPLICATION_G2"] },
+      });
+      expect(client.profiles.create).toHaveBeenCalledWith(
+        expect.objectContaining({ certificateIds: ["g2", "g1"] })
+      );
+
+      Object.defineProperty(process, "platform", { value: originalPlatform });
+    });
+
     it("uses provided certificateIds when given", async () => {
       const originalPlatform = process.platform;
       Object.defineProperty(process, "platform", { value: "linux" });
@@ -953,17 +987,40 @@ describe("sigh module", () => {
   // ──────────────────────────────────────────────────────────────────────────
   describe("installProfile", () => {
     it("writes profile to correct path", async () => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, "platform", { value: "darwin" });
       const { writeFile, mkdir } = await import("node:fs/promises");
       const content = Buffer.from("test-profile-data");
 
-      const result = await installProfile(content, "test-uuid-123");
+      try {
+        const result = await installProfile(content, "test-uuid-123");
 
-      expect(mkdir).toHaveBeenCalled();
-      expect(writeFile).toHaveBeenCalledWith(
-        expect.stringContaining("test-uuid-123.mobileprovision"),
-        content
-      );
-      expect(result).toContain("test-uuid-123.mobileprovision");
+        expect(mkdir).toHaveBeenCalled();
+        expect(writeFile).toHaveBeenCalledWith(
+          expect.stringContaining("test-uuid-123.mobileprovision"),
+          content
+        );
+        expect(result).toContain("test-uuid-123.mobileprovision");
+      } finally {
+        Object.defineProperty(process, "platform", { value: originalPlatform });
+      }
+    });
+
+    it("skips installing when not on macOS (fastlane 6e99a926e)", async () => {
+      const originalPlatform = process.platform;
+      Object.defineProperty(process, "platform", { value: "linux" });
+      const { writeFile, mkdir } = await import("node:fs/promises");
+      (writeFile as ReturnType<typeof vi.fn>).mockClear();
+      (mkdir as ReturnType<typeof vi.fn>).mockClear();
+
+      try {
+        const result = await installProfile(Buffer.from("x"), "test-uuid-123");
+        expect(result).toBeNull();
+        expect(mkdir).not.toHaveBeenCalled();
+        expect(writeFile).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(process, "platform", { value: originalPlatform });
+      }
     });
   });
 });

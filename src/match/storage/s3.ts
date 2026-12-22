@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import type { StorageBackend, StorageParams } from "./index.js";
+import type { SaveChangesOptions, StorageBackend, StorageParams } from "./index.js";
 
 export class S3Storage implements StorageBackend {
   workingDirectory: string;
@@ -26,8 +26,13 @@ export class S3Storage implements StorageBackend {
     return this.workingDirectory;
   }
 
-  async saveChanges(files: string[], _message: string): Promise<void> {
+  async saveChanges(files: string[], _message: string, options: SaveChangesOptions = {}): Promise<void> {
     const s3Path = this.prefix ? `s3://${this.bucket}/${this.prefix}` : `s3://${this.bucket}`;
+
+    for (const file of options.filesToDelete ?? []) {
+      const relativePath = file.replace(this.workingDirectory + "/", "");
+      execFileSync("aws", ["s3", "rm", `${s3Path}/${relativePath}`, "--region", this.region], { stdio: "pipe" });
+    }
 
     for (const file of files) {
       const relativePath = file.replace(this.workingDirectory + "/", "");

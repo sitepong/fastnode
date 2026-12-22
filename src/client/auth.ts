@@ -18,7 +18,11 @@ export class TokenManager {
   private expiresAt = 0;
 
   constructor(config: TokenConfig) {
-    this.config = config;
+    // fastlane af5d8bd79: a stray space or newline (a pasted CI secret) in the
+    // key or issuer id makes a JWT Apple rejects. A blank issuer is an
+    // individual key.
+    const issuerId = config.issuerId?.trim();
+    this.config = { ...config, keyId: config.keyId.trim(), issuerId: issuerId || undefined };
   }
 
   async getToken(): Promise<string> {

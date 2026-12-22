@@ -17,7 +17,7 @@ describe("DEVICE_FRAMES", () => {
       expect(device.height).toBeGreaterThan(0);
       expect(device.screenWidth).toBeGreaterThan(0);
       expect(device.screenHeight).toBeGreaterThan(0);
-      expect(["ios", "android", "mac"]).toContain(device.platform);
+      expect(["ios", "android", "mac", "any"]).toContain(device.platform);
     }
   });
 
@@ -174,5 +174,39 @@ describe("detectDeviceFromFilename", () => {
     const device = detectDeviceFromFilename("iPhone 15 Pro Max screenshot.png");
     expect(device).not.toBeNull();
     expect(device!.name).toBe("iPhone 15 Pro Max");
+  });
+});
+
+describe("fastlane 2025-2026 device additions", () => {
+  const byId = (id: string) => DEVICE_FRAMES.find((d) => d.id === id);
+
+  it("adds iPhone 17 / 17 Pro / 17 Pro Max above the 16s", () => {
+    const p16 = byId("iphone-16-pro")!.priority;
+    for (const id of ["iphone-17", "iphone-17-pro", "iphone17-pro-max"]) {
+      expect(byId(id)!.priority).toBeGreaterThan(p16);
+    }
+    expect(detectDeviceFromDimensions(1206, 2622)!.name).toBe("iPhone 17 Pro");
+    expect(detectDeviceFromDimensions(1320, 2868)!.name).toBe("iPhone 17 Pro Max");
+    expect(detectDeviceFromFilename("iPhone 17-01.png")!.name).toBe("iPhone 17");
+    expect(detectDeviceFromFilename("iphone-17-pro_home.png")!.name).toBe("iPhone 17 Pro");
+  });
+
+  it("detects iPad Pro 13-inch (M5) at 2064x2752", () => {
+    expect(detectDeviceFromDimensions(2064, 2752)!.id).toBe("ipad-pro-13-m5");
+    expect(detectDeviceFromDimensions(2752, 2064)!.id).toBe("ipad-pro-13-m5");
+  });
+
+  it("detects iPhone Duo outer and inner screens", () => {
+    expect(detectDeviceFromDimensions(1398, 2034)!.id).toBe("iphone-duo-outer");
+    expect(detectDeviceFromDimensions(2853, 2007)!.id).toBe("iphone-duo-inner");
+  });
+
+  it("Surface Pro X is detected by filename only", () => {
+    expect(detectDeviceFromDimensions(1920, 2880)).toBeNull();
+    expect(detectDeviceFromFilename("surface-pro-x_1.png")!.id).toBe("surface-pro-x");
+  });
+
+  it("iPhone 12 Pro is Graphite", () => {
+    expect(byId("iphone-12-pro")!.color).toBe("Graphite");
   });
 });

@@ -56,10 +56,11 @@ export class BetaTestersResource {
       lastName: params.lastName,
     };
     const relationships: Record<string, { data: Array<{ type: string; id: string }> }> = {};
-    if (params.betaGroupIds?.length) {
-      relationships.betaGroups = {
-        data: params.betaGroupIds.map((id) => ({ type: "betaGroups", id })),
-      };
+    // Apple rejects creating a tester in more than one group, although its docs
+    // show an array (FB25913220): create in the first, add the rest after.
+    const [firstGroup, ...otherGroups] = params.betaGroupIds ?? [];
+    if (firstGroup) {
+      relationships.betaGroups = { data: [{ type: "betaGroups", id: firstGroup }] };
     }
     if (params.appIds?.length) {
       relationships.apps = {
@@ -76,7 +77,20 @@ export class BetaTestersResource {
         },
       }
     );
+    if (otherGroups.length) await this.addToBetaGroups(response.data.id, otherGroups);
     return response.data;
+  }
+
+  /**
+   * Add a tester to beta groups in one request
+   * (POST /v1/betaTesters/{id}/relationships/betaGroups). Apple rejects the
+   * whole request if it names a group the tester is already in.
+   */
+  async addToBetaGroups(testerId: string, betaGroupIds: string[]): Promise<void> {
+    if (!betaGroupIds.length) return;
+    await this.http.post(`/v1/betaTesters/${testerId}/relationships/betaGroups`, {
+      data: betaGroupIds.map((id) => ({ type: "betaGroups", id })),
+    });
   }
 
   async delete(id: string): Promise<void> {
