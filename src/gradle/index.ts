@@ -31,6 +31,12 @@ export interface GradleBuildOptions {
   onOutput?: (chunk: string) => void;
   /** When aborted, the gradlew process group is killed to stop the build. */
   signal?: AbortSignal;
+  /**
+   * Environment for gradlew. The project's build scripts run inside it, so a
+   * caller building someone else's code passes an allowlisted env here rather
+   * than letting it inherit its own (secrets included). Default: inherit.
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface GradleBuildResult {
@@ -58,12 +64,14 @@ function runGradle(
   args: string[],
   onOutput?: (chunk: string) => void,
   signal?: AbortSignal,
+  env?: NodeJS.ProcessEnv,
 ): Promise<{ exitCode: number; output: string }> {
   return new Promise((res, rej) => {
     // detached:true makes the child a process-group leader so the whole Gradle
     // tree (daemon workers, kotlinc, etc.) can be signalled with kill(-pid).
     const proc = spawn("./gradlew", args, {
       cwd,
+      env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
     });
@@ -305,7 +313,7 @@ export async function buildAndroid(
     await ensureGradleMemory(projectDir, jvmArgs);
   }
 
-  const result = await runGradle(projectDir, args, onOutput, options.signal);
+  const result = await runGradle(projectDir, args, onOutput, options.signal, options.env);
 
   if (result.exitCode !== 0) {
     return {
